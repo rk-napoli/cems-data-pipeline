@@ -4,19 +4,23 @@ config.py — user-facing configuration for the flood-dataset pipeline.
 
 This is the ONE file you edit to control what the pipeline produces:
 
-  - LAYER_TOGGLES   turn each GEE layer on or off.
+  - LAYER_TOGGLES   turn layers on or off for Steps 2-3. The published fixed
+                    patch schema in Step 4 requires every built-in layer.
   - N_DAYS_OVERRIDE change the length of a temporal (daily) layer.
 
 The layer definitions themselves live in add_gee_layers.py. config.py applies
 your toggles / overrides to that registry and exposes `enabled_layers()`, which
 Scripts 2 and 3 iterate over. Disabling a layer here means it is never exported
-and never reported as "missing" — the pipeline produces a clean, smaller dataset
-with no failures.
+and never reported as "missing" in those stages. Step 4 intentionally rejects a
+disabled built-in layer because the released five-file patch schema is fixed;
+custom layers likewise need an explicit patch-stack implementation before they
+can become model inputs.
 
 Also holds the shared metadata paths and the step-numbered CSV names so every
 script agrees on where things live.
 """
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List
 
@@ -40,8 +44,10 @@ LAYER_TOGGLES: Dict[str, bool] = {
 
 
 # ─── 2. TEMPORAL WINDOW LENGTH ────────────────────────────────────────────────
-# Per-temporal-layer number of antecedent days (event day excluded). Overrides
-# the n_days baked into the registry. Omit a layer to keep its registry default.
+# Per-temporal-layer number of antecedent days. Overrides the n_days baked into
+# the registry. Omit a layer to keep its registry default. Precipitation and
+# SoilMoisture also export the mapping date as one extra last band, so N days
+# here gives N + 1 bands per export and 2N + 2 bands in input_2560m.
 # The exported band count follows automatically, so changing this never causes a
 # validation failure downstream.
 
@@ -144,8 +150,11 @@ _DEFAULTS = dict(vars())          # snapshot of the repo defaults, before overri
 _LOCAL_NAMES: set = set()
 try:
     import config_local as _cl
-    _LOCAL_NAMES = {n for n in vars(_cl) if not n.startswith("_")}
-    from config_local import *  # noqa: F401,F403
+    # Configuration constants are uppercase. Copy only those names so helper
+    # imports such as `Path` do not leak into this module's public namespace.
+    _LOCAL_NAMES = {n for n in vars(_cl) if n.isupper()}
+    for _name in _LOCAL_NAMES:
+        globals()[_name] = getattr(_cl, _name)
     _HAS_LOCAL = True
 except ImportError:
     _HAS_LOCAL = False
@@ -244,8 +253,11 @@ def migrate_csv_names() -> None:
 def _apply_overrides(spec: LayerSpec) -> LayerSpec:
     """Return spec with N_DAYS_OVERRIDE applied (temporal layers only)."""
     if spec.kind == "temporal" and spec.key in N_DAYS_OVERRIDE:
-        spec.n_days = int(N_DAYS_OVERRIDE[spec.key])
-    return spec
+        # Registry entries are module-level objects.  Mutating one here made a
+        # temporary override leak into every later call in the same Python
+        # process (notably notebooks and tests).  Return an independent spec.
+        return replace(spec, n_days=int(N_DAYS_OVERRIDE[spec.key]))
+    return replace(spec)
 
 
 def is_enabled(key: str) -> bool:
@@ -270,7 +282,40 @@ def enabled_keys() -> List[str]:
     return [s.key for s in enabled_layers()]
 
 
+def validate_config() -> None:
+    """Fail early on settings that cannot produce co-registered patch grids."""
+    unknown = sorted(set(LAYER_TOGGLES) - {s.key for s in add_gee_layers.all_layers()})
+    if unknown:
+        raise ValueError(f"LAYER_TOGGLES contains unknown layer(s): {', '.join(unknown)}")
+
+    for key, value in N_DAYS_OVERRIDE.items():
+        if int(value) < 1:
+            raise ValueError(f"N_DAYS_OVERRIDE[{key!r}] must be at least 1")
+
+    if TEMPORAL_BUFFER_DEG < 0:
+        raise ValueError("TEMPORAL_BUFFER_DEG must be non-negative")
+    if not 0 <= MIN_VALID_RATIO <= 1:
+        raise ValueError("MIN_VALID_RATIO must be between 0 and 1")
+    if PATCH_SIZE_M <= 0 or STRIDE_M <= 0:
+        raise ValueError("PATCH_SIZE_M and STRIDE_M must be positive")
+
+    # Step 4 extracts all resolutions from grids with one shared origin.  Patch
+    # size and stride therefore have to land on every grid exactly; flooring an
+    # offset would silently shift a coarse patch away from its 10 m footprint.
+    for resolution in (10, 80, 160, 2560):
+        if PATCH_SIZE_M % resolution:
+            raise ValueError(
+                f"PATCH_SIZE_M ({PATCH_SIZE_M}) must be divisible by {resolution} m"
+            )
+        if STRIDE_M % resolution:
+            raise ValueError(
+                f"STRIDE_M ({STRIDE_M}) must be divisible by {resolution} m "
+                "to keep every output grid aligned"
+            )
+
+
 if __name__ == "__main__":
+    validate_config()
     print("Enabled layers this run:")
     for s in enabled_layers():
         nd = f", n_days={s.n_days}" if s.kind == "temporal" else ""

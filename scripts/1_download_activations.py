@@ -69,7 +69,6 @@ SHAPEFILE_EXTENSIONS = ['.shp', '.shx', '.dbf', '.prj', '.cpg',
 # ─────────────────────────────────────────────────────────────────────────────
 
 import csv
-import json
 import re
 import shutil
 import sys
@@ -196,7 +195,8 @@ class StatusTracker:
 
     def _flush(self):
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
+        tmp = self.csv_path.with_suffix(self.csv_path.suffix + ".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
             # extrasaction="ignore": a row carrying columns from an older schema
             # (e.g. has_hydro, dcc_folder) is written without them instead of
             # raising mid-write, which would leave this file truncated.
@@ -205,6 +205,7 @@ class StatusTracker:
             writer.writeheader()
             for row in self._data.values():
                 writer.writerow(row)
+        tmp.replace(self.csv_path)
 
     def is_reorganized(self, emsr_code: str, product_folder: str) -> bool:
         rec = self.get(emsr_code, product_folder)
@@ -391,20 +392,28 @@ class EMSRDownloader:
         genuine 404 is not retried.
         """
         dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(dest.suffix + ".part")
         for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
             try:
                 r = self.session.get(url, stream=True, timeout=60, verify=False)
                 r.raise_for_status()
-                with open(dest, "wb") as f:
+                expected = int(r.headers.get("Content-Length", 0))
+                received = 0
+                with open(part, "wb") as f:
                     for chunk in r.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
+                            received += len(chunk)
+                if expected and received != expected:
+                    raise IOError(
+                        f"truncated response: expected {expected} bytes, got {received}"
+                    )
+                part.replace(dest)
                 if attempt > 1:
                     print(f"        ✓ succeeded on attempt {attempt}")
                 return True
             except Exception as e:
-                if dest.exists():
-                    dest.unlink()
+                part.unlink(missing_ok=True)
                 status = getattr(getattr(e, "response", None), "status_code", None)
                 if status in (403, 404):
                     print(f"        ✗ Download failed ({status}, not retrying): {e}")
@@ -502,8 +511,9 @@ class EMSRDownloader:
         folder_name = product["folder_name"]
         dest_dir    = activation_raw_dir / folder_name
 
-        if dest_dir.exists() and any(dest_dir.rglob("*.shp")):
-            print(f"        ↩  already downloaded")
+        if (dest_dir.exists() and any(dest_dir.rglob("*.shp"))
+                and any(dest_dir.rglob("*.pdf"))):
+            print("        ↩  already downloaded")
             return True
 
         zip_url  = product["vector_url"]
@@ -519,7 +529,8 @@ class EMSRDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         ok = self._extract_zip(zip_path, dest_dir)
         zip_path.unlink(missing_ok=True)
-        return ok
+        return bool(ok and any(dest_dir.rglob("*.shp"))
+                    and any(dest_dir.rglob("*.pdf")))
 
     # ── HTML method (EMSR < API_THRESHOLD) ───────────────────────────────
 
@@ -650,8 +661,6 @@ class EMSRDownloader:
         already_has_shp = dest_dir.exists() and any(dest_dir.rglob("*.shp"))
         already_has_pdf = dest_dir.exists() and any(dest_dir.rglob("*.pdf"))
 
-        success = False
-
         # Download and extract vector ZIP
         if product["vector_url"] and not already_has_shp:
             zip_url  = product["vector_url"]
@@ -662,11 +671,8 @@ class EMSRDownloader:
             if self._download_file(zip_url, zip_path):
                 vector_dir = dest_dir / "VECTOR"
                 vector_dir.mkdir(parents=True, exist_ok=True)
-                if self._extract_zip(zip_path, vector_dir):
-                    success = True
+                self._extract_zip(zip_path, vector_dir)
                 zip_path.unlink(missing_ok=True)
-        elif already_has_shp:
-            success = True
 
         # Download PDF
         if product["pdf_url"] and not already_has_pdf:
@@ -674,12 +680,13 @@ class EMSRDownloader:
             pdf_dest = dest_dir / pdf_name
             dest_dir.mkdir(parents=True, exist_ok=True)
             print(f"        ↓  {pdf_name}")
-            if self._download_file(product["pdf_url"], pdf_dest):
-                success = True
-        elif already_has_pdf:
-            success = True
+            self._download_file(product["pdf_url"], pdf_dest)
 
-        return success
+        # Both artefact types are required downstream.  Returning success when
+        # only the PDF or only the vectors arrived made raw_downloaded="yes"
+        # permanent and prevented the missing half from ever being retried.
+        return bool(dest_dir.exists() and any(dest_dir.rglob("*.shp"))
+                    and any(dest_dir.rglob("*.pdf")))
 
     # ── public interface ──────────────────────────────────────────────────
 
@@ -759,23 +766,87 @@ class PDFParser:
 
     # ── date extraction ───────────────────────────────────────────────────
 
-    # "Situation as of DD/MM/YYYY" in many languages, or standalone dates
+    # The mapping date is the "Situation as of" date in the map title
+    # ("Flood - Situation as of DD/MM/YYYY"). The map's "Relevant date records"
+    # table, which get_text('blocks') flattens to
+    # "Event Situation as of <event date> <situation date>", puts the Event date
+    # (when the flood began) FIRST, so a plain "Situation as of <date>" search
+    # returns the Event date there. Both regexes tolerate the spaced-font
+    # artefact ("Situ ation as o f").
+    _D = r"(\d{1,2}/\d{1,2}/\d{4})"
+    _SEP = r"\s*\|?\s*"
+    _SAO = r"\s*".join("situationasof")
+    _EVENT = r"\s*".join("event")
+    _SITUATION_TITLE = re.compile(
+        r"(" + _EVENT + _SEP + r")?" + _SAO + _SEP + _D, re.IGNORECASE)
+    _SITUATION_TABLE = re.compile(
+        _EVENT + _SEP + _SAO + _SEP + _D
+        + r"(?:\s*\d{1,2}:\d{2}(?:\s*UTC)?)?" + _SEP + _D, re.IGNORECASE)
+    # "Post-event image: ... (acquired on D1 ...) - ... (acquired on D2 ...)":
+    # every acquisition date up to the next block, pre-event entry or base layer.
+    _POST_EVENT = re.compile(
+        r"\s*".join("post-event") + r"\s*" + r"\s*".join("image")
+        + r"(.*?)(?=\||" + r"\s*".join("pre-event") + r"|" + r"\s*".join("base vector") + r"|$)",
+        re.IGNORECASE | re.DOTALL)
+    _ACQUIRED = re.compile(r"\s*".join("acquired") + r"\s+on\s+" + _D, re.IGNORECASE)
+    # A title or table date this far from every post-event image is a typo on
+    # the map (e.g. EMSR631 AOI02 states 2023 for an image acquired in 2022).
+    _MAX_IMAGE_GAP_DAYS = 180
+
+    # Fallbacks for older maps without an English "Situation as of".
     _DATE_PATTERNS = [
-        r"[Ss]ituation\s+as\s+of\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
         r"[Ss]ituation\s+au\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
         r"[Ss]ituazione\s+al\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
         r"[Ss]tand\s+vom\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
-        r"[Ff]lood\s*[-–]\s*[Ss]ituation\s+as\s+of\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
         r"[Ff]lood\s*[-–]\s*(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
-        r"as\s+of\s+(\d{1,2}[/.]?\d{1,2}[/.]?\d{4})",
     ]
 
     def extract_date(self, pdf_path: Path) -> Optional[str]:
         """
-        Return YYYYMMDD string for the event date, or None.
-        Tries all pages, all date patterns.
+        Return the mapping date as YYYYMMDD, or None.
+
+        The mapping date is the CEMS "Situation as of" date: the acquisition
+        date of the image the flood was delineated from. In order:
+          1. the map title's "Situation as of" date, unless it contradicts both
+             the date table and the post-event image dates (then the table's);
+          2. the date table's situation date (the second date of its row);
+          3. the latest post-event image acquisition date;
+          4. the older-map patterns above.
+        A title or table date more than _MAX_IMAGE_GAP_DAYS from every
+        post-event image date is skipped as a typo.
         """
         full_text = self._get_blocks_text(pdf_path)
+        title = next((self._parse_date(m.group(2))
+                      for m in self._SITUATION_TITLE.finditer(full_text)
+                      if not m.group(1)), None)
+        m = self._SITUATION_TABLE.search(full_text)
+        table = self._parse_date(m.group(2)) if m else None
+        sources = self.extract_sources(pdf_path)
+        posts = {d for d in (sources.get("post_event_date"),
+                             sources.get("post_event_date2"))
+                 if d and re.fullmatch(r"\d{8}", d)}
+        # A map can list several post-event images in one entry; take them all.
+        for block in self._POST_EVENT.finditer(full_text):
+            for a in self._ACQUIRED.finditer(block.group(1)):
+                d = self._parse_date(a.group(1))
+                if d:
+                    posts.add(d)
+
+        def plausible(d: str) -> bool:
+            if not posts:
+                return True
+            day = datetime.strptime(d, "%Y%m%d")
+            return min(abs((day - datetime.strptime(p, "%Y%m%d")).days)
+                       for p in posts) <= self._MAX_IMAGE_GAP_DAYS
+
+        if title and plausible(title):
+            if posts and title not in posts and table in posts:
+                return table
+            return title
+        if table and plausible(table):
+            return table
+        if posts:
+            return max(posts)
         for pat in self._DATE_PATTERNS:
             m = re.search(pat, full_text, re.IGNORECASE)
             if m:
@@ -783,11 +854,6 @@ class PDFParser:
                 parsed = self._parse_date(raw)
                 if parsed:
                     return parsed
-        # Last resort: any date-like token
-        for m in re.finditer(r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", full_text):
-            parsed = self._parse_date(m.group(0))
-            if parsed:
-                return parsed
         return None
 
     def _parse_date(self, raw: str) -> Optional[str]:
@@ -834,7 +900,6 @@ class PDFParser:
 
         if post_texts:
             for i, pt in enumerate(post_texts[:2]):  # max 2 post-event sensors
-                pfx = "post_event_" if i == 0 else "post_event_2"
                 # adjust second prefix to match field names
                 if i == 1:
                     d = self._parse_image_entry(pt, prefix="post_event_")
@@ -1301,7 +1366,8 @@ class ActivationReorganizer:
 
     def convert(self, product_dir: Path, act_folder: Path) -> Tuple[bool, Dict[str, bool], str]:
         """Returns (overall_success, {has_aoi, has_event}, message)."""
-        if act_folder.exists() and (act_folder / "aoi" / "aoi.shp").exists():
+        if ((act_folder / "aoi" / "aoi.shp").exists()
+                and (act_folder / "flood_extent" / "event.shp").exists()):
             return True, {"aoi": True, "event": True}, "already done"
 
         aoi_shp   = self.finder.find_aoi(product_dir)
@@ -1309,6 +1375,8 @@ class ActivationReorganizer:
 
         if not aoi_shp:
             return False, {"aoi": False, "event": bool(event_shp)}, "missing aoi shapefile"
+        if not event_shp:
+            return False, {"aoi": True, "event": False}, "missing event shapefile"
 
         act_folder.mkdir(parents=True, exist_ok=True)
 
@@ -1383,8 +1451,9 @@ def fetch_flood_codes_by_date(date_start: str, date_end: str) -> List[Dict]:
             r.raise_for_status()
             data = r.json()
         except Exception as e:
-            print(f"\n  ! API error: {e}")
-            break
+            raise RuntimeError(
+                f"Copernicus activation-list request failed on page {page + 1}: {e}"
+            ) from e
 
         for act in data.get("results", []):
             category = act.get("category", {})
@@ -1531,35 +1600,42 @@ def main():
         for prod in products:
             folder = prod["folder_name"]
             print(f"\n    [{folder}]")
+            product_dir = activation_raw_dir / folder
 
             # ── Step 3: download raw ──────────────────────────────────────
-            if status.is_raw_done(code, folder):
-                print(f"      ↩  raw already downloaded")
+            raw_complete = (product_dir.exists()
+                            and any(product_dir.rglob("*.shp"))
+                            and any(product_dir.rglob("*.pdf")))
+            if status.is_raw_done(code, folder) and raw_complete:
+                print("      ↩  raw already downloaded")
             else:
                 ok = dl.download_product(code, prod, activation_raw_dir)
                 if not ok:
-                    print(f"      ✗  download failed")
-                    status.upsert({"emsr_code": code, "product_folder": folder,
-                                   "event_type": event_type,                                    "raw_downloaded": "no",
-                                   "skipped_reason": "download failed"})
+                    print("      ✗  download failed")
+                    status.upsert({
+                        "emsr_code": code, "product_folder": folder,
+                        "event_type": event_type, "raw_downloaded": "no",
+                        "skipped_reason": "download failed",
+                    })
                     stats["errors"] += 1
                     time.sleep(REQUEST_DELAY)
                     continue
                 stats["downloaded"] += 1
-                status.upsert({"emsr_code": code, "product_folder": folder,
-                               "event_type": event_type,                                "raw_downloaded": "yes"})
-
-            product_dir = activation_raw_dir / folder
+                status.upsert({
+                    "emsr_code": code, "product_folder": folder,
+                    "event_type": event_type, "raw_downloaded": "yes",
+                })
 
             # ── Step 4: find PDF (mandatory) + extract date ───────────────
             pdf_path = pdf_p.find_pdf(product_dir)
 
             if not pdf_path:
-                print(f"      –  skipping: no PDF found (not a map product)")
-                status.upsert({"emsr_code": code, "product_folder": folder,
-                               "event_type": event_type,                                "raw_downloaded": "yes",
-                               "pdf_found": "no",
-                               "skipped_reason": "no pdf"})
+                print("      –  skipping: no PDF found (not a map product)")
+                status.upsert({
+                    "emsr_code": code, "product_folder": folder,
+                    "event_type": event_type, "raw_downloaded": "yes",
+                    "pdf_found": "no", "skipped_reason": "no pdf",
+                })
                 time.sleep(REQUEST_DELAY)
                 continue
 
@@ -1567,11 +1643,12 @@ def main():
 
             # ── Step 4b: skip reference/overview products (no event shp) ──
             if not reorg_conv.finder.find_event(product_dir):
-                print(f"      –  skipping: no event shapefile (reference/overview product)")
-                status.upsert({"emsr_code": code, "product_folder": folder,
-                               "event_type": event_type,                                "raw_downloaded": "yes",
-                               "pdf_found": "yes",
-                               "skipped_reason": "no event shapefile"})
+                print("      –  skipping: no event shapefile (reference/overview product)")
+                status.upsert({
+                    "emsr_code": code, "product_folder": folder,
+                    "event_type": event_type, "raw_downloaded": "yes",
+                    "pdf_found": "yes", "skipped_reason": "no event shapefile",
+                })
                 time.sleep(REQUEST_DELAY)
                 continue
 
@@ -1583,7 +1660,7 @@ def main():
                 if date_str:
                     print(f"      Date (delivery fallback): {date_str}")
                 else:
-                    print(f"      ! no date found")
+                    print("      ! no date found")
 
             status.upsert({"emsr_code": code, "product_folder": folder,
                            "pdf_found":       "yes",
@@ -1601,11 +1678,19 @@ def main():
                 status.upsert({"emsr_code": code, "product_folder": folder,
                                "pre_event_sensor": pre, "post_event_sensors": post})
             else:
-                print(f"      ↩  sources already extracted")
+                print("      ↩  sources already extracted")
 
             # ── Step 6: reorganization ─────────────────────────────────────
-            if status.is_reorganized(code, folder):
-                print(f"      ↩  already reorganized")
+            rec = status.get(code, folder) or {}
+            old_rel = rec.get("act_folder", "")
+            old_act = ACT_DIR / old_rel if old_rel else None
+            reorg_complete = bool(
+                old_act
+                and (old_act / "aoi" / "aoi.shp").exists()
+                and (old_act / "flood_extent" / "event.shp").exists()
+            )
+            if status.is_reorganized(code, folder) and reorg_complete:
+                print("      ↩  already reorganized")
                 stats["reorg_ok"] += 1
                 continue
 
@@ -1625,6 +1710,7 @@ def main():
                     "reorg_converted":  "yes",
                     "has_aoi":        "yes" if flags["aoi"]   else "no",
                     "has_event":      "yes" if flags["event"] else "no",
+                    "skipped_reason": "",
                 })
             else:
                 print(f"      ✗  reorganization failed: {msg}")

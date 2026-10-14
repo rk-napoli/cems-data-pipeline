@@ -7,6 +7,9 @@ exports. Every script reads the registry from here:
 
   - Script 2 (submit) exports one GeoTIFF per ENABLED layer.
   - Script 3 (metadata) reports, per activation, which enabled layers arrived.
+  - Script 4 keeps the published core schema fixed. A custom layer is retained
+    at event level but requires a corresponding patch-stack implementation if
+    it should become a model input.
 
 To add your own layer, copy one of the TEMPLATE blocks at the bottom, give it a
 unique `key` and `filename`, set the GEE `collection`, `bands`, `resolution_m`
@@ -20,9 +23,12 @@ Three layer KINDS:
               fixed. Provide a `builder(region) -> ee.Image`.
 
   "temporal"  one band per antecedent day (Precipitation, SoilMoisture). Band
-              count = n_days (set per layer / overridable in config.py). Provide
-              a `builder(region, event_date, n_days) -> ee.Image`. Exported over
-              the AOI expanded by a buffer at the layer's native resolution.
+              count = n_days (set per layer / overridable in config.py), plus
+              one band for the mapping date itself when include_event_day is
+              set. Provide a `builder(region, event_date, n_days) -> ee.Image`;
+              a layer with include_event_day=True is called with
+              include_event_day=True as well. Exported over the AOI expanded by
+              a buffer at the layer's native resolution.
 
   "composite" a pre-event median composite with adaptive coverage logic (S1, S2
               indices). These have bespoke builders that live in Script 2 and are
@@ -31,7 +37,7 @@ Three layer KINDS:
 A LayerSpec is the only object the rest of the pipeline needs to know about.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Callable, List, Optional
 
@@ -48,7 +54,8 @@ class LayerSpec:
     kind: str                             # "static" | "temporal" | "composite"
     bands: Optional[int] = None           # fixed band count (static/composite)
     resolution_m: float = 10.0            # nominal native resolution, metres
-    n_days: Optional[int] = None          # temporal layers only (band count)
+    n_days: Optional[int] = None          # temporal layers only: antecedent days
+    include_event_day: bool = False       # temporal: add the mapping date as a last band
     buffered: bool = False                # export over buffered AOI (temporal)
     builder: Optional[Callable] = None    # static/temporal builders live here
     builder_name: Optional[str] = None    # composite builders live in Script 2
@@ -57,7 +64,7 @@ class LayerSpec:
     def band_count(self) -> int:
         """Expected number of bands for this layer given its current config."""
         if self.kind == "temporal":
-            return int(self.n_days)
+            return int(self.n_days) + (1 if self.include_event_day else 0)
         return int(self.bands)
 
 
@@ -108,16 +115,19 @@ def build_esa_pw(region):
 
 # ─── TEMPORAL BUILDERS ────────────────────────────────────────────────────────
 
-def build_precipitation(region, event_date: date, n_days: int):
+def build_precipitation(region, event_date: date, n_days: int,
+                        include_event_day: bool = False):
     """
-    GPM-IMERG V07 daily total precipitation for the n_days antecedent days,
-    event day excluded: bands [event_date-n_days ... event_date-1], oldest first.
+    GPM-IMERG V07 daily total precipitation for the n_days antecedent days:
+    bands [event_date-n_days ... event_date-1], oldest first, plus event_date
+    itself as the last band when include_event_day.
     IMERG gives a half-hourly rate (mm/hr); the daily total (mm) sums the day's
     rates x 0.5 hr. Bands named 'Precipitation_YYYYMMDD'.
     """
     import ee
+    last = -1 if include_event_day else 0
     bands = []
-    for offset in range(n_days, 0, -1):
+    for offset in range(n_days, last, -1):
         d     = event_date - timedelta(days=offset)
         dstr  = d.strftime("%Y%m%d")
         start = d.isoformat()
@@ -134,14 +144,19 @@ def build_precipitation(region, event_date: date, n_days: int):
     return ee.Image(bands)
 
 
-def build_soil_moisture(region, event_date: date, n_days: int):
+def build_soil_moisture(region, event_date: date, n_days: int,
+                        include_event_day: bool = False):
     """
     SMAP L4 surface soil moisture (NASA/SMAP/SPL4SMGP/008) for the n_days
-    antecedent days, event day excluded. Bands named 'SM_YYYYMMDD'.
+    antecedent days, oldest first, plus event_date itself as the last band when
+    include_event_day. Bands named 'SM_YYYYMMDD'.
+    Each band is the daily mean of the day's eight 3-hourly values (each value
+    is a 3-hour average, so the mean is the 00-24 UTC average).
     """
     import ee
+    last = -1 if include_event_day else 0
     bands = []
-    for offset in range(n_days, 0, -1):
+    for offset in range(n_days, last, -1):
         d     = event_date - timedelta(days=offset)
         dstr  = d.strftime("%Y%m%d")
         start = d.isoformat()
@@ -150,7 +165,7 @@ def build_soil_moisture(region, event_date: date, n_days: int):
                .filterDate(start, end).select("sm_surface"))
         img = ee.Image(ee.Algorithms.If(
             col.size().gt(0),
-            col.first().rename(f"SM_{dstr}"),
+            col.mean().toFloat().rename(f"SM_{dstr}"),
             ee.Image.constant(9999).rename(f"SM_{dstr}").toFloat()
         )).unmask(9999)
         bands.append(img)
@@ -188,17 +203,21 @@ CORE_LAYERS: List[LayerSpec] = [
         description="ESA WorldCover 2021 class-80 permanent-water mask "
                     "(the released permanent-water layer).",
     ),
+    # The released input_2560m carries the mapping date as bands 61-62, so both
+    # temporal core layers export n_days antecedent days plus the event day.
     LayerSpec(
         key="Precipitation", filename="Precipitation.tif", kind="temporal",
-        n_days=30, resolution_m=11000.0, buffered=True,
+        n_days=30, include_event_day=True, resolution_m=11000.0, buffered=True,
         builder=build_precipitation,
-        description="GPM-IMERG V07 daily precipitation (mm/day).",
+        description="GPM-IMERG V07 daily precipitation (mm/day), "
+                    "antecedent days + mapping date.",
     ),
     LayerSpec(
         key="SoilMoisture", filename="SoilMoisture.tif", kind="temporal",
-        n_days=30, resolution_m=9500.0, buffered=True,
+        n_days=30, include_event_day=True, resolution_m=9500.0, buffered=True,
         builder=build_soil_moisture,
-        description="SMAP L4 daily surface soil moisture (m3/m3).",
+        description="SMAP L4 daily surface soil moisture (m3/m3), "
+                    "antecedent days + mapping date.",
     ),
 ]
 
@@ -228,7 +247,9 @@ CUSTOM_LAYERS: List[LayerSpec] = [
 #
 # TEMPORAL layer — one band per antecedent day. Define a
 # builder(region, event_date, n_days) -> ee.Image that returns an n_days-band
-# image (see build_precipitation for the pattern), then:
+# image (see build_precipitation for the pattern). To also export the mapping
+# date as a last band, set include_event_day=True and give the builder an
+# include_event_day parameter, as build_precipitation does. Then:
 #
 #   TEMPORAL_TEMPLATE = LayerSpec(
 #       key="MyDaily", filename="MyDaily.tif", kind="temporal",

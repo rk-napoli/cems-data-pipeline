@@ -11,15 +11,19 @@ The split runs after patch extraction (Step 4) because it balances by PATCH
 count: the weight of each event is how many patches it yields, which is only
 known once the patches exist.
 
-Two HARD constraints are always enforced, so every run produces a leak-free
+Three HARD constraints are always enforced, so every run produces a leak-free
 split:
   1. Level-5 basin exclusivity  - no HydroBASINS Pfafstetter Level-5 basin
      appears in more than one split.
   2. Whole-event integrity       - every event lives entirely in one split; no
      event is fragmented.
-Events that share a Level-5 basin must therefore travel together, so the script
-builds the connected components of the event-to-basin graph (union-find) and
-assigns whole components.
+  3. Activation exclusivity      - every event of one CEMS activation lands in
+     the same split. One storm reaches several basins and CEMS maps all of them
+     under one activation, so basin-disjointness alone does not stop the same
+     physical flood appearing in two splits.
+Events that share a Level-5 basin, and events of the same activation, must
+therefore travel together, so the script builds the connected components of the
+event-to-basin-and-activation graph (union-find) and assigns whole components.
 
 Everything else is a SOFT objective, applied best-effort so the result is
 balanced but a valid split is always returned:
@@ -44,9 +48,10 @@ Usage
   python scripts/5_make_splits.py
 """
 
+import argparse
+import os
 import sys
 from collections import defaultdict
-from pathlib import Path
 
 try:
     import numpy as np
@@ -80,7 +85,8 @@ def event_size_bin(aoi_area_km2):
 
 def basin_codes(value):
     """Level-5 codes for a patch: a dash-joined string of one or more codes."""
-    return set(b for b in str(value).split("-") if b and b != "nan")
+    missing = {"", "nan", "none", "unknown", "<na>"}
+    return set(b for b in str(value).split("-") if b.lower() not in missing)
 
 
 # ── UNION-FIND OVER EVENTS SHARING AN L5 BASIN ───────────────────────────────
@@ -101,19 +107,41 @@ class UnionFind:
             self.parent[ra] = rb
 
 
+def activation_of(folder_name):
+    """EMSR code: the first underscore-separated token of the event folder."""
+    return str(folder_name).split("_")[0]
+
+
 def build_components(df):
-    """Group events into connected components linked by shared L5 basins."""
+    """
+    Group events into connected components linked by shared L5 basins AND by
+    shared CEMS activation.
+
+    Basin-disjointness alone does not keep a flood out of two splits: one storm
+    reaches several basins, and CEMS issues one activation across all of them.
+    Under basin+event linking only, 19 of 190 activations spanned more than one
+    split, covering 60,866 patches (10.7%) — the same physical flood appearing in
+    both train and test. Linking every event of an activation makes activations
+    and basins travel together as one indivisible component.
+    """
     events = df["folder_name"].unique()
     uf = UnionFind()
     for fn in events:
         uf.find(fn)
     basin_to_events = defaultdict(list)
+    act_to_events = defaultdict(list)
     ev_basins = df.groupby("folder_name")["basin_id"].agg(
         lambda s: set().union(*(basin_codes(v) for v in s)))
     for fn in events:
         for b in ev_basins[fn]:
             basin_to_events[b].append(fn)
+        act_to_events[activation_of(fn)].append(fn)
+    # events sharing a basin travel together
     for evs in basin_to_events.values():
+        for other in evs[1:]:
+            uf.union(evs[0], other)
+    # events of the same activation travel together
+    for evs in act_to_events.values():
         for other in evs[1:]:
             uf.union(evs[0], other)
     comp_of = {fn: uf.find(fn) for fn in events}
@@ -128,14 +156,23 @@ def assign_splits(df, ev):
     # Continent drives the soft per-continent balancing. If the catalog has no
     # continent column (an older Step 3), fall back to one global bucket: the
     # hard basin/event constraints still hold and a valid split is still made.
+    df = df.copy()
     if "continent" not in df.columns or df["continent"].isna().all():
-        df = df.copy()
         df["continent"] = "all"
+    else:
+        df["continent"] = df["continent"].fillna("unknown").replace("", "unknown")
+    if "resolution_class" not in df.columns:
+        df["resolution_class"] = "unknown"
+    else:
+        df["resolution_class"] = (
+            df["resolution_class"].fillna("unknown").replace("", "unknown")
+        )
     e_npatch = df.groupby("folder_name").size()
-    mode = lambda s: s.mode().iat[0]
+    mode = lambda s: s.mode().iat[0] if not s.mode().empty else "unknown"
     e_cont = df.groupby("folder_name")["continent"].agg(mode)
     e_res = df.groupby("folder_name")["resolution_class"].agg(mode)
-    area = ev.set_index("folder_name")["aoi_area_km2"].to_dict()
+    area = (ev.set_index("folder_name")["aoi_area_km2"].to_dict()
+            if {"folder_name", "aoi_area_km2"} <= set(ev.columns) else {})
     e_size = {fn: event_size_bin(area.get(fn, np.nan)) for fn in e_npatch.index}
 
     comp_of, comps = build_components(df)
@@ -183,14 +220,46 @@ def assign_splits(df, ev):
     for cl in comp_list:
         by_cont[cl["cont"]].append(cl)
 
-    assign = {}
+    # Preserve prior assignments on extension runs.  A new event sharing a basin
+    # component with an old event inherits that split.  Conflicting old values
+    # indicate pre-existing leakage and are rejected rather than silently moved.
+    fixed = {}
+    if "split" in df.columns:
+        for cl in comp_list:
+            values = set(
+                df.loc[df["folder_name"].isin(cl["fns"]), "split"]
+                .dropna().astype(str)
+            ) - {""}
+            bad = values - set(SPLITS)
+            if bad:
+                raise ValueError(f"invalid existing split value(s): {sorted(bad)}")
+            if len(values) > 1:
+                raise ValueError(
+                    f"existing component spans multiple splits: {sorted(values)}"
+                )
+            if values:
+                fixed[cl["comp"]] = next(iter(values))
+
+    assign = dict(fixed)
+    for cl in comp_list:
+        if cl["comp"] in fixed:
+            split = fixed[cl["comp"]]
+            for key, value in cl["st"].items():
+                if key[0] in ("res", "size"):
+                    rs_ach[split][key] += value
+
     for cont, cls in by_cont.items():
         cls.sort(key=lambda x: -x["n"])
         tot = sum(c["n"] for c in cls)
         target = {s: TARGET[s] * tot for s in SPLITS}
         achieved = {s: 0 for s in SPLITS}
+        for cl in cls:
+            if cl["comp"] in fixed:
+                achieved[fixed[cl["comp"]]] += cl["n"]
         cap = max(target["val"], target["test"])
         for cl in cls:
+            if cl["comp"] in fixed:
+                continue
             if cl["n"] > cap:
                 best = "train"  # oversized component -> train (keeps val/test small)
             else:
@@ -211,18 +280,31 @@ def check_leakage(df):
     exb = df[["basin_id", "split"]].copy()
     exb["basin_id"] = exb["basin_id"].astype(str).str.split("-")
     exb = exb.explode("basin_id")
-    exb = exb[(exb["basin_id"] != "") & (exb["basin_id"] != "nan")]
+    exb = exb[~exb["basin_id"].str.lower().isin(
+        ["", "nan", "none", "unknown", "<na>"]
+    )]
     basin_span = exb.groupby("basin_id")["split"].nunique()
     event_span = df.groupby("folder_name")["split"].nunique()
+    act = df[["folder_name", "split"]].copy()
+    act["activation"] = act["folder_name"].map(activation_of)
+    act_span = act.groupby("activation")["split"].nunique()
     nb = int((basin_span > 1).sum())
     ne = int((event_span > 1).sum())
-    print(f"  L5 basins spanning >1 split: {nb} of {basin_span.size}")
-    print(f"  events spanning >1 split:    {ne} of {event_span.size}")
-    return nb == 0 and ne == 0
+    na = int((act_span > 1).sum())
+    print(f"  L5 basins spanning >1 split:   {nb} of {basin_span.size}")
+    print(f"  events spanning >1 split:      {ne} of {event_span.size}")
+    print(f"  activations spanning >1 split: {na} of {act_span.size}")
+    return nb == 0 and ne == 0 and na == 0
 
 
 # ── PLOTS (optional) ─────────────────────────────────────────────────────────
 def make_plots(df, ev):
+    # Headless/HPC environments often expose a read-only $HOME. Keep
+    # matplotlib's cache inside the selected data tree instead of emitting a
+    # warning or trying to write outside it.
+    mpl_cache = config.DATA_DIR / ".matplotlib"
+    mpl_cache.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("MPLCONFIGDIR", str(mpl_cache))
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -312,7 +394,19 @@ def make_plots(df, ev):
 
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
-def main():
+def _to_csv_atomic(df, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    df.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.parse_args(argv)
+
     print("=" * 70)
     print("  Script 5: Make train/val/test split")
     print("=" * 70)
@@ -327,7 +421,19 @@ def main():
         columns=["folder_name", "aoi_area_km2"])
     print(f"  patches={len(df):,}  events(catalog)={len(ev):,}")
 
-    ev_split = assign_splits(df, ev)
+    required = {"folder_name", "basin_id", "resolution_class"}
+    missing = sorted(required - set(df.columns))
+    if missing:
+        parser.error(f"patch index is missing required column(s): {', '.join(missing)}")
+    if df.empty:
+        parser.error("patch index is empty; Step 4 produced no usable patches")
+    if df["folder_name"].isna().any():
+        parser.error("patch index contains rows with no folder_name")
+
+    try:
+        ev_split = assign_splits(df, ev)
+    except ValueError as exc:
+        parser.error(str(exc))
     df["split"] = df["folder_name"].map(ev_split)
 
     if not check_leakage(df):
@@ -336,13 +442,13 @@ def main():
 
     ratios = (df["split"].value_counts() / len(df) * 100).round(1).to_dict()
     counts = df.groupby("split")["folder_name"].nunique().to_dict()
-    print(f"  patch ratios: " +
+    print("  patch ratios: " +
           "  ".join(f"{s} {ratios.get(s, 0)}%" for s in SPLITS))
-    print(f"  event counts: " +
+    print("  event counts: " +
           "  ".join(f"{s} {counts.get(s, 0)}" for s in SPLITS))
 
     # write split into both metadata files
-    df.to_csv(PATCH_CSV, index=False)
+    _to_csv_atomic(df, PATCH_CSV)
     if not ev.empty:
         # Keep any split already recorded for events that are not in this run.
         # `ev.get("split")` is None when the catalog has no split column yet
@@ -352,13 +458,18 @@ def main():
         if "split" in ev.columns:
             assigned = assigned.fillna(ev["split"])
         ev["split"] = assigned
-        ev.to_csv(EVENT_CSV, index=False)
+        patch_counts = df.groupby("folder_name").size()
+        counted = ev["folder_name"].map(patch_counts)
+        if "n_patches" in ev.columns:
+            counted = counted.fillna(ev["n_patches"])
+        ev["n_patches"] = counted.astype("Int64")
+        _to_csv_atomic(ev, EVENT_CSV)
 
     # three split index files
     SPLIT_DIR.mkdir(parents=True, exist_ok=True)
     for s, path in zip(SPLITS, (config.CSV_TRAIN_PATCHES, config.CSV_VAL_PATCHES,
                                 config.CSV_TEST_PATCHES)):
-        df[df["split"] == s].to_csv(path, index=False)
+        _to_csv_atomic(df[df["split"] == s], path)
     print(f"  wrote split column + {SPLIT_DIR.name}/{{train,val,test}}_patches.csv")
 
     make_plots(df, ev)

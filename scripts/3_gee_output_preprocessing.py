@@ -51,10 +51,11 @@ Usage:
   python scripts/3_gee_output_preprocessing.py
 """
 
+import argparse
 import csv
 import sys
 import zipfile
-from datetime import datetime
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -70,7 +71,6 @@ except ImportError:
 
 try:
     import geopandas as gpd
-    from shapely.geometry import Point
 except ImportError:
     print("ERROR: geopandas not found. Install with: pip install geopandas")
     sys.exit(1)
@@ -137,9 +137,12 @@ KOPPEN_LABEL = {"A": "A Tropical", "B": "B Arid", "C": "C Temperate",
 # to REPORT missing layers, never to drop an activation. flood_mask is added
 # because Script 3 produces it locally (it is not a GEE export).
 def _expected_layers():
-    layers = {spec.key: {"file": spec.filename, "bands": spec.band_count()}
+    layers = {spec.key: {"file": spec.filename, "bands": spec.band_count(),
+                         "temporal": spec.kind == "temporal"}
               for spec in enabled_layers()}
-    layers["flood_mask"] = {"file": "flood_mask.tif", "bands": 1}
+    layers["flood_mask"] = {
+        "file": "flood_mask.tif", "bands": 1, "temporal": False
+    }
     return layers
 
 # Legacy GEE export name → canonical filename (kept for older exports on disk).
@@ -198,7 +201,7 @@ def reorganize_export(export_root: Path) -> bool:
     # For each enabled layer, find its tiles "{stem}-XXXX-YYYY.tif" and mosaic
     # them. Temporal layers are date-stamped (Precipitation_YYYYMMDD_YYYYMMDD),
     # so their stem is discovered from disk and the merged file keeps that name.
-    merge_specs = []  # (tile_prefix, out_name)
+    merge_specs = []  # (tile_prefix, out_name, expected_bands)
     for spec in enabled_layers():
         stem = spec.filename[:-4]
         if spec.kind == "temporal":
@@ -206,11 +209,11 @@ def reorganize_export(export_root: Path) -> bool:
             dated = {t.name.split("-")[0] for t in export_root.glob(f"{stem}_*-*.tif")}
             dated |= {p.stem for p in export_root.glob(f"{stem}_*.tif") if "-" not in p.stem}
             for d in sorted(dated):
-                merge_specs.append((d, f"{d}.tif"))
+                merge_specs.append((d, f"{d}.tif", spec.band_count()))
         else:
-            merge_specs.append((stem, spec.filename))
+            merge_specs.append((stem, spec.filename, spec.band_count()))
 
-    for prefix, out_name in merge_specs:
+    for prefix, out_name, expected_bands in merge_specs:
         out_path = export_root / out_name
         tiles    = sorted(export_root.glob(f"{prefix}-*.tif"))
 
@@ -218,10 +221,13 @@ def reorganize_export(export_root: Path) -> bool:
             continue  # no tiles; single file or already merged
 
         if out_path.exists():
-            # merged file already present — just clean up leftover tiles
-            for t in tiles:
-                t.unlink(missing_ok=True)
-            continue
+            if is_valid_tif(out_path, expected_bands):
+                # A valid merged file already exists; leftover tiles are stale.
+                for t in tiles:
+                    t.unlink(missing_ok=True)
+                continue
+            print(f"    ! replacing corrupt merged file: {out_path.name}")
+            out_path.unlink()
 
         # Validate tiles (skip 0-byte/corrupt files — they were incomplete downloads)
         valid_tiles = [t for t in tiles if t.stat().st_size > 0]
@@ -231,23 +237,28 @@ def reorganize_export(export_root: Path) -> bool:
         if len(valid_tiles) < len(tiles):
             bad = [t.name for t in tiles if t.stat().st_size == 0]
             print(f"    ! skipping corrupt (0-byte) tiles for {prefix}: {bad}")
-            print(f"      Delete them and re-run script 2, then script 3 again")
+            print("      Delete them and re-run script 2, then script 3 again")
             continue
 
+        tmp_path = out_path.with_suffix(".tmp.tif")
         try:
-            datasets = [rasterio.open(t) for t in valid_tiles]
-            mosaic, transform = rio_merge(datasets)
-            profile = datasets[0].profile.copy()
-            profile.update(height=mosaic.shape[1], width=mosaic.shape[2],
-                           transform=transform)
-            with rasterio.open(out_path, "w", **profile) as dst:
-                dst.write(mosaic)
-            for ds in datasets:
-                ds.close()
+            with ExitStack() as stack:
+                datasets = [stack.enter_context(rasterio.open(t)) for t in valid_tiles]
+                mosaic, transform = rio_merge(datasets)
+                profile = datasets[0].profile.copy()
+                profile.update(height=mosaic.shape[1], width=mosaic.shape[2],
+                               transform=transform)
+                with rasterio.open(tmp_path, "w", **profile) as dst:
+                    dst.write(mosaic)
+            if not is_valid_tif(tmp_path, expected_bands):
+                tmp_path.unlink(missing_ok=True)
+                raise ValueError("merged output failed GeoTIFF validation")
+            tmp_path.replace(out_path)
             for t in valid_tiles:
                 t.unlink(missing_ok=True)
             print(f"    merged {len(valid_tiles)} {prefix} tiles → {out_path.name}")
         except Exception as e:
+            tmp_path.unlink(missing_ok=True)
             print(f"    ! tile merge failed for {prefix}: {e}")
 
     # ── Step 3: rename to canonical filenames ─────────────────────────────────
@@ -258,7 +269,20 @@ def reorganize_export(export_root: Path) -> bool:
             if not dst.exists():
                 src.rename(dst)
             else:
-                src.unlink()  # dst already produced by tile merge; drop the duplicate
+                # Never discard the only readable copy merely because a corrupt
+                # canonical path happens to exist.
+                try:
+                    with rasterio.open(src) as src_ds:
+                        expected = src_ds.count
+                    if is_valid_tif(dst, expected):
+                        src.unlink()
+                    else:
+                        dst.unlink()
+                        src.rename(dst)
+                except Exception:
+                    # Keep both for inspection; missing_layers_for will reject a
+                    # corrupt canonical file instead of hiding the problem.
+                    pass
 
     return True
 
@@ -300,6 +324,17 @@ def get_post_sensor_resolution(post_sensor_string: str) -> Optional[float]:
     return min(resolutions) if resolutions else None
 
 
+def mapping_date(folder_name: str) -> str:
+    """
+    YYYY-MM-DD from the folder name's YYYYMMDD suffix: the CEMS "Situation as
+    of" date that Step 1 read from the map, i.e. the acquisition date of the
+    image the flood was delineated from. Step 2's antecedent windows end here.
+    """
+    import re
+    m = re.search(r"_(\d{4})(\d{2})(\d{2})$", folder_name)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
+
+
 def classify_resolution(resolution_m: Optional[float]) -> str:
     if resolution_m is None:
         return 'unknown'
@@ -337,18 +372,34 @@ def is_valid_tif(file_path: Path, expected_bands: int) -> bool:
         return False
 
 
-def _resolve_layer_file(folder: Path, fname: str) -> Optional[Path]:
+def is_valid_flood_mask(folder: Path) -> bool:
+    """The binary label must share the exact Sentinel-1 reference grid."""
+    mask_path = folder / "flood_mask.tif"
+    ref_path = folder / "S1_VV_VH.tif"
+    if not is_valid_tif(mask_path, 1) or not is_valid_tif(ref_path, 2):
+        return False
+    try:
+        with rasterio.open(mask_path) as mask, rasterio.open(ref_path) as ref:
+            return (
+                mask.crs == ref.crs
+                and (mask.width, mask.height) == (ref.width, ref.height)
+                and mask.transform.almost_equals(ref.transform)
+            )
+    except Exception:
+        return False
+
+
+def _resolve_layer_files(folder: Path, fname: str, temporal: bool = False) -> List[Path]:
     """
     Locate a layer file in an event folder. Temporal layers are date-stamped
     (e.g. Precipitation_YYYYMMDD_YYYYMMDD.tif), so they are matched by glob on
     the filename stem; everything else is an exact name.
     """
     stem = fname[:-4]
-    if stem in ("Precipitation", "SoilMoisture"):
-        hits = sorted(folder.glob(f"{stem}_*.tif"))
-        return hits[0] if hits else None
+    if temporal:
+        return sorted(folder.glob(f"{stem}_*.tif"))
     p = folder / fname
-    return p if p.exists() else None
+    return [p] if p.exists() else []
 
 
 def missing_layers_for(folder: Path) -> List[str]:
@@ -359,8 +410,12 @@ def missing_layers_for(folder: Path) -> List[str]:
     """
     missing = []
     for key, spec in _expected_layers().items():
-        path = _resolve_layer_file(folder, spec["file"])
-        if path is None or not is_valid_tif(path, spec["bands"]):
+        if key == "flood_mask":
+            if not is_valid_flood_mask(folder):
+                missing.append(key)
+            continue
+        paths = _resolve_layer_files(folder, spec["file"], spec["temporal"])
+        if not any(is_valid_tif(path, spec["bands"]) for path in paths):
             missing.append(key)
     return missing
 
@@ -516,7 +571,10 @@ def rasterize_flood_mask(export_folder: Path, act_folder: Path) -> bool:
     s1_tif    = export_folder / "S1_VV_VH.tif"
 
     if out_tif.exists():
-        return True
+        if is_valid_flood_mask(export_folder):
+            return True
+        print(f"      ! replacing corrupt flood mask: {out_tif.name}")
+        out_tif.unlink()
 
     if not flood_shp.exists():
         return False
@@ -532,7 +590,9 @@ def rasterize_flood_mask(export_folder: Path, act_folder: Path) -> bool:
             width     = ref.width
 
         flood_gdf = gpd.read_file(flood_shp)
-        if flood_gdf.crs and flood_gdf.crs.to_epsg() != crs.to_epsg():
+        if crs is None or flood_gdf.crs is None:
+            return False
+        if flood_gdf.crs != crs:
             flood_gdf = flood_gdf.to_crs(crs)
 
         shapes = [(geom, 1) for geom in flood_gdf.geometry if geom is not None and not geom.is_empty]
@@ -558,12 +618,18 @@ def rasterize_flood_mask(export_folder: Path, act_folder: Path) -> bool:
             'transform': transform,
             'compress': 'lzw',
         }
-        with rasterio.open(out_tif, 'w', **profile) as dst:
+        tmp_tif = out_tif.with_suffix('.tmp.tif')
+        with rasterio.open(tmp_tif, 'w', **profile) as dst:
             dst.write(mask, 1)
+        if not is_valid_tif(tmp_tif, 1):
+            tmp_tif.unlink(missing_ok=True)
+            return False
+        tmp_tif.replace(out_tif)
 
         return True
 
     except Exception as e:
+        out_tif.with_suffix('.tmp.tif').unlink(missing_ok=True)
         print(f"      ! flood_mask rasterization failed: {e}")
         return False
 
@@ -734,7 +800,27 @@ def find_activation_in_exports(folder_name: str) -> Optional[Path]:
     return p if p.exists() else None
 
 
-def main():
+def _write_csv_atomic(path: Path, fieldnames: List[str], rows: List[Dict]) -> None:
+    """Write a CSV via a sibling temporary file, then replace it atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
+    tmp.replace(path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.parse_args(argv)
+    try:
+        config.validate_config()
+    except ValueError as exc:
+        parser.error(str(exc))
+
     print("=" * 72)
     print("  GEE Output Preprocessing  (Script 3)")
     print(f"  BASE_DIR        : {BASE_DIR}")
@@ -793,19 +879,19 @@ def main():
         print(f"  ✓ Loaded {len(ne)} country polygons")
     except Exception as e:
         print(f"  ! Could not load continents: {e}")
-        print(f"  ! WARNING: the `continent` column will be EMPTY for every event")
-        print(f"  !          in this run. Step 5 balances the split per continent,")
-        print(f"  !          so re-run this step before splitting.")
+        print("  ! WARNING: the `continent` column will be EMPTY for every event")
+        print("  !          in this run. Step 5 balances the split per continent,")
+        print("  !          so re-run this step before splitting.")
     try:
         ensure_koppen()
         koppen = rasterio.open(KOPPEN_TIF)
         print("  ✓ Loaded Koppen-Geiger raster")
     except Exception as e:
         print(f"  ! Could not load Koppen raster: {e}")
-        print(f"  ! WARNING: the `climate` column will be EMPTY for every event")
-        print(f"  !          in this run. The catalog is otherwise complete, so")
-        print(f"  !          Steps 4 and 5 still work; re-run this step once the")
-        print(f"  !          download succeeds to fill the column in place.")
+        print("  ! WARNING: the `climate` column will be EMPTY for every event")
+        print("  !          in this run. The catalog is otherwise complete, so")
+        print("  !          Steps 4 and 5 still work; re-run this step once the")
+        print("  !          download succeeds to fill the column in place.")
 
     # Load gee_tasks_record.csv
     print("\n[3/6] Loading gee_tasks_record.csv...")
@@ -843,7 +929,7 @@ def main():
         if export_folder is None:
             continue
         act_folder = ACTIVATIONS_DIR / emsr_code / folder_name
-        if (export_folder / "flood_mask.tif").exists():
+        if is_valid_flood_mask(export_folder):
             mask_skip += 1
             continue
         ok = rasterize_flood_mask(export_folder, act_folder)
@@ -865,7 +951,9 @@ def main():
     total = len(tracking_df)
     complete_count = 0
     gated_count = 0
-    CORE_KEYS = set(core_keys())
+    # The locally generated flood label is as fundamental as a core input.
+    # Admitting an event without it caused Step 4 to emit an all-zero label.
+    CORE_KEYS = set(core_keys()) | {"flood_mask"}
 
     for idx, row in tracking_df.iterrows():
         folder_name = row['folder_name']
@@ -946,6 +1034,7 @@ def main():
             'climate': climate if climate is not None else '',
             'aoi_area_km2': aoi_area_km2 if aoi_area_km2 is not None else '',
             'flooded_area_km2': flooded_area_km2 if flooded_area_km2 is not None else '',
+            'mapping_date': mapping_date(folder_name),
         })
 
         if (idx + 1) % 100 == 0:
@@ -955,6 +1044,7 @@ def main():
         'folder_name', 'basin_id', 'event_sensor',
         'sensor_resolution_m', 'resolution_class',
         'continent', 'climate', 'aoi_area_km2', 'flooded_area_km2',
+        'mapping_date',
     ]
 
     # The complete catalog is the accumulated record of every event ever
@@ -971,32 +1061,50 @@ def main():
     new_records = [r for r in catalog_records if r['folder_name'] not in existing]
 
     # New events from this run.
-    with open(DATASET_METADATA_CSV, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(new_records)
+    _write_csv_atomic(DATASET_METADATA_CSV, fieldnames, new_records)
 
-    # Full accumulated catalog: prior rows are settled and never modified (this
-    # preserves any 'split' Step 5 wrote). Only genuinely new events are added.
+    # Refresh base metadata for events seen again while preserving downstream
+    # fields such as split/n_patches.  Blank values caused by an unavailable
+    # optional context raster do not erase a previously populated value.  This
+    # makes the documented "re-run Step 3 to fill context" workflow effective.
     merged = dict(existing)
-    for r in new_records:
-        merged[r['folder_name']] = r
-    # Prior rows may carry extra columns (e.g. a 'split' added by Step 5); keep
-    # them by extending the header with any field beyond the base set.
-    extra = [k for k in next(iter(merged.values()), {}) if k not in fieldnames]
+    updated_count = 0
+    for record in catalog_records:
+        name = record['folder_name']
+        combined = dict(merged.get(name, {}))
+        before = {key: combined.get(key, '') for key in fieldnames}
+        for key in fieldnames:
+            value = record.get(key, '')
+            missing_value = value in ('', None) or (
+                key in {'basin_id', 'resolution_class'} and value == 'unknown'
+            )
+            if not missing_value or key not in combined:
+                combined[key] = value
+        merged[name] = combined
+        if name in existing and any(
+                str(before.get(key, '')) != str(combined.get(key, ''))
+                for key in fieldnames):
+            updated_count += 1
+
+    # Keep every extra column found in prior rows, not only those on the first.
+    extra = []
+    for row in merged.values():
+        for key in row:
+            if key not in fieldnames and key not in extra:
+                extra.append(key)
     complete_fields = fieldnames + extra
-    with open(COMPLETE_METADATA_CSV, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=complete_fields, extrasaction='ignore')
-        writer.writeheader()
-        for row in merged.values():
-            writer.writerow({k: row.get(k, '') for k in complete_fields})
+    complete_rows = [
+        {key: row.get(key, '') for key in complete_fields}
+        for row in merged.values()
+    ]
+    _write_csv_atomic(COMPLETE_METADATA_CSV, complete_fields, complete_rows)
 
     # Write the missing-layers report (only events with absences).
-    with open(MISSING_LAYERS_CSV, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(
-            f, fieldnames=['folder_name', 'n_missing', 'missing_layers', 'core_missing'])
-        writer.writeheader()
-        writer.writerows(missing_records)
+    _write_csv_atomic(
+        MISSING_LAYERS_CSV,
+        ['folder_name', 'n_missing', 'missing_layers', 'core_missing'],
+        missing_records,
+    )
 
     print()
     print("=" * 72)
@@ -1004,6 +1112,7 @@ def main():
     print("=" * 72)
     print(f"  Events cataloged this run    : {len(catalog_records)}")
     print(f"  New this run                 : {len(new_records)}")
+    print(f"  Existing rows refreshed      : {updated_count}")
     print(f"  Complete catalog total       : {len(merged)}")
     print(f"  Flood masks rasterized       : {mask_ok}  (skipped: {mask_skip}, failed: {mask_fail})")
     print(f"  Complete (all enabled layers): {complete_count}")

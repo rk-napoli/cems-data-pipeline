@@ -13,8 +13,8 @@ continue with Script 3 preprocessing.
   MERIT.tif           4 bands   MERIT Hydro (elevation, flow dir, UDA, HAND)
   Soil.tif            2 bands   ISRIC SoilGrids v2.0 topsoil clay + sand
   ESA_WorldCover_PermanentWater.tif  1 band  ESA WorldCover 2021 permanent water
-  Precipitation_{first}_{last}.tif  30 bands  GPM-IMERG V07 daily precip (30 antecedent days, event excluded)
-  SoilMoisture_{first}_{last}.tif   30 bands  SMAP L4 daily soil moisture (30 antecedent days, NASA/SMAP/SPL4SMGP/008)
+  Precipitation_{first}_{last}.tif  31 bands  GPM-IMERG V07 daily precip (30 antecedent days + mapping date last)
+  SoilMoisture_{first}_{last}.tif   31 bands  SMAP L4 daily soil moisture (30 antecedent days + mapping date last, NASA/SMAP/SPL4SMGP/008)
 
 Temporal Fallback Strategy (Smart Iterative with Real Coverage Checking):
 
@@ -46,9 +46,7 @@ Temporal Fallback Strategy (Smart Iterative with Real Coverage Checking):
     Step 2 - Seasonal Fallback (only if all current year thresholds insufficient):
       - Check if coverage < 98% after trying all current year thresholds
       - If yes: Use same iterative approach with seasonal period
-        Year Selection Strategy:
-          - 2017-2024: Use NEXT year (more data available ahead)
-          - 2025+: Use PREVIOUS year (recent events)
+        Year Selection: always the PREVIOUS year, so no image is acquired after the event
       - Fill current year gaps with seasonal data
 
     Why This is SMARTER:
@@ -76,7 +74,8 @@ Download tracking:
     - "NA" = No GEE images available (won't retry)
     - "no" = Not yet submitted / not available in exports
     - "yes" = File exists and passes validation
-  Activations with any "NA" layer are skipped automatically.
+  Activations with an "NA" enabled core layer are skipped automatically.
+  A missing custom layer is tracked but does not exclude the event.
   Activations without a flood-extent polygon are skipped.
 
 Modes:
@@ -112,7 +111,7 @@ S2_COVERAGE_THRESHOLD = 0.98        # If coverage < 98%, add seasonal fallback
 
 # Seasonal fallback (only triggered if current year has >1% gaps)
 S2_USE_SEASONAL_FALLBACK = True     # Enable/disable seasonal fallback
-S2_SEASONAL_STRATEGY = 'auto'       # 'auto' = next year for early events, prev year for recent
+S2_SEASONAL_STRATEGY = 'previous'   # same season of the previous year only, never after the event
 
 # GEE export pixel size (degrees) - fine reference grid for the 10 m layers.
 # S1, S2 indices and ESA_PW are exported on this grid. MERIT (90 m) and SoilGrids
@@ -140,14 +139,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import rasterio
 from rasterio.transform import Affine
+from rasterio.windows import Window
 
 import config
 from config import enabled_layers, enabled_keys
+from add_gee_layers import all_layers, core_keys
 
 # Where the layers land, and where Script 3 preprocessing reads them from.
 # Alias of GEE_EXPORTS_DIR (set in PATH SETUP below) — one directory, so the
@@ -317,34 +318,47 @@ def download_image(image, crs_transform: list, width: int, height: int,
         img = image.unmask(NODATA)  # only fills still-masked pixels
         if len(jobs) > 200:
             print(f"        ({len(jobs)} tiles @{tile}px, budget {deadline // 60} min)")
-        arr = np.full((len(band_names), height, width), NODATA, dtype=np.float32)
-        ex = ThreadPoolExecutor(max_workers=MAX_WORKERS)
-        futs = [ex.submit(_fetch_tile, img, band_names, crs_transform, *j)
-                for j in jobs]
-        try:
-            for fut in as_completed(futs, timeout=deadline):
-                col0, row0, data = fut.result()
-                arr[:, row0:row0 + data.shape[1],
-                    col0:col0 + data.shape[2]] = data
-            ex.shutdown(wait=True)
-        except FuturesTimeout:
-            # A tile is wedged (hung getDownloadURL / stalled socket). Abandon
-            # without waiting so the caller can move on; leaked threads unwind
-            # on their own once their urlopen timeout finally fires.
-            ex.shutdown(wait=False, cancel_futures=True)
-            print(f"        ✗ direct download timed out after {deadline}s "
-                  f"(layer abandoned)")
-            tmp.unlink(missing_ok=True)
-            return False
         tf = Affine(*crs_transform[:2], crs_transform[2],
                     *crs_transform[3:5], crs_transform[5])
         prof = dict(driver="GTiff", dtype="float32", count=len(band_names),
                     width=width, height=height, crs="EPSG:4326", transform=tf,
                     nodata=NODATA, compress="lzw", tiled=True,
                     bigtiff="if_safer")
+        # Write each tile as it arrives instead of retaining the entire scene in
+        # RAM.  A 26k x 30k two-band activation otherwise consumes >6 GiB for
+        # this one array and was the main source of apparent stalls/OOM kills.
+        timed_out = False
         with rasterio.open(tmp, "w", **prof) as dst:
-            dst.write(arr)
             dst.descriptions = tuple(band_names)
+            ex = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+            futs = [ex.submit(_fetch_tile, img, band_names, crs_transform, *j)
+                    for j in jobs]
+            try:
+                for fut in as_completed(futs, timeout=deadline):
+                    col0, row0, data = fut.result()
+                    if data.shape[0] != len(band_names):
+                        raise ValueError(
+                            f"tile returned {data.shape[0]} bands, "
+                            f"expected {len(band_names)}"
+                        )
+                    dst.write(
+                        data.astype(np.float32, copy=False),
+                        window=Window(col0, row0, data.shape[2], data.shape[1]),
+                    )
+                ex.shutdown(wait=True)
+                ex = None
+            except FuturesTimeout:
+                # A tile is wedged (hung getDownloadURL / stalled socket).
+                ex.shutdown(wait=False, cancel_futures=True)
+                ex = None
+                print(f"        ✗ direct download timed out after {deadline}s "
+                      f"(layer abandoned)")
+                timed_out = True
+        if timed_out:
+            # Unlink only after GDAL has closed the dataset. This also works on
+            # Windows, where an open file cannot be removed.
+            tmp.unlink(missing_ok=True)
+            return False
         tmp.rename(out_path)
         return True
     except _HardTimeout:
@@ -358,6 +372,8 @@ def download_image(image, crs_transform: list, width: int, height: int,
         tmp.unlink(missing_ok=True)
         return False
     except Exception as e:
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
         print(f"        ✗ direct download failed: {e}")
         tmp.unlink(missing_ok=True)
         return False
@@ -365,15 +381,6 @@ def download_image(image, crs_transform: list, width: int, height: int,
         if have_alarm:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, prev_handler)
-
-try:
-    import rasterio
-    import rasterio.mask
-    import numpy as np
-except ImportError:
-    print("ERROR: rasterio not found in this environment.")
-    sys.exit(1)
-
 
 # ─── PATH SETUP ──────────────────────────────────────────────────────────────
 
@@ -391,6 +398,8 @@ GEE_TASKS_CSV            = config.CSV_GEE_EXPORT_STATUS
 
 # Layers this run exports, in registry order, after applying config toggles.
 ALL_LAYERS = enabled_keys()
+ALL_REGISTERED_LAYERS = [spec.key for spec in all_layers()]
+ENABLED_CORE_LAYERS = set(ALL_LAYERS) & set(core_keys())
 
 
 # ─── DOWNLOAD TRACKER ────────────────────────────────────────────────────────
@@ -414,11 +423,11 @@ class DownloadTracker:
         return self._data.get(folder_name)
 
     def has_na(self, folder_name: str) -> bool:
-        """Check if activation has any NA layers."""
+        """Check if an enabled core layer is unavailable for this activation."""
         rec = self.get(folder_name)
         if not rec:
             return False
-        for layer in ALL_LAYERS:
+        for layer in ENABLED_CORE_LAYERS:
             if rec.get(layer) == "NA":
                 return True
         return False
@@ -447,29 +456,26 @@ class DownloadTracker:
             rec[layer] = "NA"
         else:
             # Create new record with NA
-            rec = {
-                'EMSR_code': emsr_code,
-                'folder_name': folder_name,
-                'S1': 'no',
-                'S2_indices': 'no',
-                'MERIT': 'no',
-                'Soil': 'no',
-                'ESA_PW': 'no',
-                'Precipitation': 'no',
-                'SoilMoisture': 'no',
-            }
+            rec = {'EMSR_code': emsr_code, 'folder_name': folder_name,
+                   **{key: 'no' for key in ALL_REGISTERED_LAYERS}}
             rec[layer] = 'NA'
         self.upsert(rec)
 
     def _flush(self):
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
-            fieldnames = ['EMSR_code', 'folder_name', 'S1', 'S2_indices',
-                         'MERIT', 'Soil', 'ESA_PW', 'Precipitation', 'SoilMoisture']
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+        tmp = self.csv_path.with_suffix(self.csv_path.suffix + ".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            extras = sorted({k for row in self._data.values() for k in row}
+                            - {'EMSR_code', 'folder_name'}
+                            - set(ALL_REGISTERED_LAYERS))
+            fieldnames = (['EMSR_code', 'folder_name']
+                          + ALL_REGISTERED_LAYERS + extras)
+            writer = csv.DictWriter(f, fieldnames=fieldnames,
+                                    extrasaction='ignore')
             writer.writeheader()
             for row in self._data.values():
                 writer.writerow(row)
+        tmp.replace(self.csv_path)
 
 
 # ─── UTILITIES ───────────────────────────────────────────────────────────────
@@ -639,7 +645,8 @@ def check_layer_coverage(raster_path: Path, flood_extent_shp: Path) -> bool:
         return False
 
 
-def find_layer_in_exports(folder_name: str, layer_name: str) -> Optional[Path]:
+def find_layer_in_exports(folder_name: str, layer_name: str,
+                          expected_bands: int = None) -> Optional[Path]:
     """
     Find a layer file in GEE_exports/{folder_name}/.
 
@@ -657,16 +664,19 @@ def find_layer_in_exports(folder_name: str, layer_name: str) -> Optional[Path]:
                   GEE_EXPORTS_DIR / folder_name]
     stem = Path(layer_name).stem
     for search_dir in candidates:
+        matches = []
         layer_path = search_dir / layer_name
         if layer_path.exists():
-            return layer_path
+            matches.append(layer_path)
         # Temporal layers carry their window in the filename
         # (Precipitation.tif -> Precipitation_20230122_20230220.tif), so an
         # exact-name lookup misses them; match on the stem prefix instead.
         if search_dir.is_dir():
-            hits = sorted(search_dir.glob(f"{stem}_*.tif"))
-            if hits:
-                return hits[0]
+            matches.extend(p for p in sorted(search_dir.glob(f"{stem}_*.tif"))
+                           if p not in matches)
+        for match in matches:
+            if expected_bands is None or is_valid_tif(match, expected_bands):
+                return match
     return None
 
 
@@ -743,7 +753,9 @@ def update_download_tracking_csv(download_tracker: DownloadTracker):
                     record[layer_key] = 'NA'
                 else:
                     # Check if file exists in exports
-                    layer_path = find_layer_in_exports(folder_name, layer_file)
+                    layer_path = find_layer_in_exports(
+                        folder_name, layer_file, expected_bands
+                    )
 
                     if layer_path is None:
                         record[layer_key] = 'no'
@@ -765,15 +777,17 @@ def update_download_tracking_csv(download_tracker: DownloadTracker):
     META_DIR.mkdir(parents=True, exist_ok=True)
 
     if tracking_records:
-        with open(GEE_TASKS_CSV, 'w', newline='', encoding='utf-8') as f:
+        tmp = GEE_TASKS_CSV.with_suffix(GEE_TASKS_CSV.suffix + '.tmp')
+        with open(tmp, 'w', newline='', encoding='utf-8') as f:
             fieldnames = ['EMSR_code', 'folder_name'] + ALL_LAYERS
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             writer.writeheader()
             writer.writerows(tracking_records)
+        tmp.replace(GEE_TASKS_CSV)
 
         print(f"  ✓ Written {len(tracking_records)} records to {GEE_TASKS_CSV}")
     else:
-        print(f"  ! No activations with flood extent found")
+        print("  ! No activations with flood extent found")
 
 
 # ─── GEE IMAGE BUILDERS ───────────────────────────────────────────────────────
@@ -793,8 +807,8 @@ def calculate_coverage(image, aoi):
     # Calculate total AOI area
     aoi_area = aoi.area(maxError=1)
 
-    # Try multiple scales (coarse to fine) to avoid memory errors
-    for scale in [100, 30, 10]:
+    # Start at native detail, then relax if Earth Engine rejects the request.
+    for scale in [10, 30, 100]:
         try:
             # Sum valid pixel areas
             result = valid_mask.multiply(ee.Image.pixelArea()).reduceRegion(
@@ -814,7 +828,9 @@ def calculate_coverage(image, aoi):
 
             # CLIENT-SIDE: Retrieve actual value from server
             coverage_value = coverage.getInfo()
-            return coverage_value
+            # Boundary pixels on the sampling grid can slightly over-count the
+            # vector area (observed as 100.14%). Physical coverage is bounded.
+            return max(0.0, min(100.0, float(coverage_value)))
 
         except Exception as e:
             if scale == 100:  # Last attempt failed
@@ -862,7 +878,7 @@ def build_s1(region, event_date: date):
         )
 
     print(f"        S1 Windows: {S1_WINDOWS} days, target coverage: {S1_TARGET_COVERAGE*100}%")
-    print(f"        S1: Iterating through temporal windows...")
+    print("        S1: Iterating through temporal windows...")
 
     s1_result = None
     s1_coverage = 0.0
@@ -896,7 +912,7 @@ def build_s1(region, event_date: date):
             # STOP if coverage sufficient
             if coverage >= (S1_TARGET_COVERAGE * 100):
                 print(f"        S1   ✓ Achieved {coverage:.2f}% coverage (threshold: {S1_TARGET_COVERAGE*100}%)")
-                print(f"        S1   ✓ STOPPING - Coverage sufficient!")
+                print("        S1   ✓ STOPPING - Coverage sufficient!")
                 break
 
         except Exception as e:
@@ -909,7 +925,7 @@ def build_s1(region, event_date: date):
 
     # If no composite was built (no S1 images available), mark as NA
     if s1_result is None:
-        print(f"        S1   ! No S1 images available - SKIPPING task submission")
+        print("        S1   ! No S1 images available - SKIPPING task submission")
         return None, {}
 
     # Check if final coverage is sufficient
@@ -945,8 +961,7 @@ def build_s2_indices(region, event_date: date):
 
       2. Seasonal Fallback (only if all current year thresholds insufficient):
          - Same iterative approach with seasonal period
-         - 2017-2024: Use next year (more data available)
-         - 2025+: Use previous year (recent events)
+         - Always the previous year, so no image is acquired after the event
 
     Why This is SMARTER:
       ✓ Uses .getInfo() to measure ACTUAL coverage (not server-side blind check)
@@ -996,7 +1011,7 @@ def build_s2_indices(region, event_date: date):
     end_date = event_date
     all_cloud_thresholds = [S2_CLOUD_INITIAL] + S2_CLOUD_PROGRESSIVE
 
-    print(f"        S2 Current Year: Iterating through cloud thresholds...")
+    print("        S2 Current Year: Iterating through cloud thresholds...")
 
     current_year_result = None
     current_year_coverage = 0.0
@@ -1012,7 +1027,7 @@ def build_s2_indices(region, event_date: date):
         try:
             num_images = col.size().getInfo()
             if num_images == 0:
-                print(f"No S2 images (0 images found)")
+                print("No S2 images (0 images found)")
                 continue  # Skip to next cloud threshold
         except Exception as e:
             print(f"Failed to check collection size: {e}")
@@ -1039,7 +1054,7 @@ def build_s2_indices(region, event_date: date):
             # STOP if coverage sufficient
             if coverage >= (S2_COVERAGE_THRESHOLD * 100):
                 print(f"        S2   ✓ Achieved {coverage:.2f}% coverage (threshold: {S2_COVERAGE_THRESHOLD*100}%)")
-                print(f"        S2   ✓ STOPPING - Coverage sufficient!")
+                print("        S2   ✓ STOPPING - Coverage sufficient!")
                 break
 
         except Exception as e:
@@ -1052,12 +1067,12 @@ def build_s2_indices(region, event_date: date):
 
     # If no composite was built (no S2 images available), mark as NA
     if current_year_result is None:
-        print(f"        S2   ! No S2 images available - SKIPPING task submission")
+        print("        S2   ! No S2 images available - SKIPPING task submission")
         return None, {}
 
     # ── Check if Seasonal Fallback Needed ─────────────────────────────────
     if not S2_USE_SEASONAL_FALLBACK:
-        print(f"        S2 Seasonal fallback: DISABLED")
+        print("        S2 Seasonal fallback: DISABLED")
         return current_year_result.unmask(-9999), _s2_prov(False, None, current_year_coverage)
 
     # Only add seasonal if coverage insufficient
@@ -1068,14 +1083,9 @@ def build_s2_indices(region, event_date: date):
     # Coverage insufficient - add seasonal fallback
     print(f"        S2 Seasonal fallback: NEEDED (coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}%)")
 
-    # Determine seasonal year
-    event_year = event_date.year
-    if event_year <= 2024:
-        seasonal_year = event_year + 1
-        seasonal_strategy = "NEXT year"
-    else:
-        seasonal_year = event_year - 1
-        seasonal_strategy = "PREVIOUS year"
+    # Seasonal year: always the previous year, never a year after the event
+    seasonal_year = event_date.year - 1
+    seasonal_strategy = "PREVIOUS year"
 
     print(f"        S2 Seasonal fallback: Using {seasonal_strategy} ({seasonal_year})")
 
@@ -1086,10 +1096,9 @@ def build_s2_indices(region, event_date: date):
         end_seasonal = event_seasonal
 
         print(f"        S2 Seasonal period: {start_seasonal.isoformat()} to {end_seasonal.isoformat()}")
-        print(f"        S2 Seasonal: Iterating through cloud thresholds...")
+        print("        S2 Seasonal: Iterating through cloud thresholds...")
 
         seasonal_result = None
-        seasonal_coverage = 0.0
 
         for cloud_threshold in all_cloud_thresholds:
             print(f"        S2   → Cloud threshold {cloud_threshold}%: ", end="")
@@ -1100,7 +1109,7 @@ def build_s2_indices(region, event_date: date):
             try:
                 num_images = col.size().getInfo()
                 if num_images == 0:
-                    print(f"No S2 images (0 images found)")
+                    print("No S2 images (0 images found)")
                     continue  # Skip to next cloud threshold
             except Exception as e:
                 print(f"Failed to check collection size: {e}")
@@ -1120,12 +1129,10 @@ def build_s2_indices(region, event_date: date):
                 else:
                     seasonal_result = seasonal_result.unmask(composite)
 
-                seasonal_coverage = coverage
-
                 # STOP if coverage sufficient
                 if coverage >= (S2_COVERAGE_THRESHOLD * 100):
                     print(f"        S2   ✓ Seasonal achieved {coverage:.2f}% coverage")
-                    print(f"        S2   ✓ STOPPING - Coverage sufficient!")
+                    print("        S2   ✓ STOPPING - Coverage sufficient!")
                     break
 
             except Exception as e:
@@ -1158,7 +1165,7 @@ def build_s2_indices(region, event_date: date):
 
     except ValueError:
         # Handle leap year edge case (Feb 29)
-        print(f"        S2 Seasonal fallback: Leap year edge case (Feb 29) - skipping seasonal")
+        print("        S2 Seasonal fallback: Leap year edge case (Feb 29) - skipping seasonal")
         if current_year_coverage < (S2_COVERAGE_THRESHOLD * 100):
             print(f"        S2   ! Coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% - SKIPPING task submission")
             return None, {}
@@ -1229,7 +1236,7 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
 
     # Check if activation has any NA layers - skip if so
     if download_tracker.has_na(act_name):
-        print(f"    ⚠ Activation has NA layers (no images available) — skipping")
+        print("    ⚠ Activation has NA layers (no images available) — skipping")
         return 0
 
     # Parse event date
@@ -1241,7 +1248,7 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
     # Read AOI bounds
     bounds = _read_aoi_bounds(act_folder)
     if not bounds:
-        print(f"    ! no AOI shapefile found — skipping")
+        print("    ! no AOI shapefile found — skipping")
         return 0
 
     minx, miny, maxx, maxy, crs_tf = _snap_bounds(*bounds, PIXEL_DEG)
@@ -1281,7 +1288,7 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
             build = COMPOSITE_BUILDERS[spec.builder_name]
             img, prov = build(region, event_date)
             if img is None:
-                print(f"        ✗ Marked as NA (no images available)")
+                print("        ✗ Marked as NA (no images available)")
                 download_tracker.mark_layer_na(emsr_code, act_name, key)
                 continue
             ok = _submit(img, prefix(stem), crs_tf, act_name, key,
@@ -1293,12 +1300,19 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
             deg = TEMPORAL_DEG.get(key, spec.resolution_m / 111000.0)
             t_minx, t_miny, t_maxx, t_maxy, t_tf = _snap_bounds(*buf, deg)
             t_region = _gee_region(t_minx, t_miny, t_maxx, t_maxy)
-            img = spec.builder(t_region, event_date, spec.n_days)
-            # Stamp the antecedent window into the filename: oldest day (event
-            # date minus n_days) and newest day (event date minus 1, event day
-            # excluded), e.g. Precipitation_20200714_20200812.tif.
+            # A layer that carries the mapping date gets it as its last band;
+            # other temporal builders keep the three-argument signature.
+            if spec.include_event_day:
+                img = spec.builder(t_region, event_date, spec.n_days,
+                                   include_event_day=True)
+            else:
+                img = spec.builder(t_region, event_date, spec.n_days)
+            # Stamp the window into the filename: oldest day (event date minus
+            # n_days) and newest day (the event date when it is included, else
+            # the day before), e.g. Precipitation_20200714_20200813.tif.
+            last_offset = 0 if spec.include_event_day else 1
             first_day = (event_date - timedelta(days=spec.n_days)).strftime("%Y%m%d")
-            last_day  = (event_date - timedelta(days=1)).strftime("%Y%m%d")
+            last_day  = (event_date - timedelta(days=last_offset)).strftime("%Y%m%d")
             dated = f"{spec.filename[:-4]}_{first_day}_{last_day}"
             ok = _submit(img, prefix(dated), t_tf, act_name, key,
                          bounds4=(t_minx, t_miny, t_maxx, t_maxy), pixel=deg)
@@ -1343,6 +1357,10 @@ def main():
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be 1 or greater")
+    try:
+        config.validate_config()
+    except ValueError as exc:
+        parser.error(str(exc))
 
     submit_to_gee = (SUBMIT_TO_GEE.lower() == 'yes')
     status_only = args.update_tracking
@@ -1353,11 +1371,11 @@ def main():
     print(f"  Activations dir  : {ACTIVATIONS_DIR}")
     print(f"  GEE exports dir  : {GEE_EXPORTS_DIR}")
     if status_only:
-        print(f"  Mode             : UPDATE TRACKING ONLY (--update-tracking)")
+        print("  Mode             : UPDATE TRACKING ONLY (--update-tracking)")
     elif not submit_to_gee:
-        print(f"  Mode             : TRACKING ONLY (submit_to_gee=no)")
+        print("  Mode             : TRACKING ONLY (submit_to_gee=no)")
     else:
-        print(f"  Mode             : SUBMIT TO GEE (submit_to_gee=yes)")
+        print("  Mode             : SUBMIT TO GEE (submit_to_gee=yes)")
     print(f"  Layers enabled   : {', '.join(ALL_LAYERS)}")
     print("=" * 72)
 
@@ -1468,7 +1486,7 @@ def main():
         print()
         print(f"  Download tracking CSV: {GEE_TASKS_CSV}")
         print()
-        print("  Note: Activations with 'NA' status in any layer are skipped")
+        print("  Note: Activations with 'NA' in an enabled core layer are skipped")
         print("        (NA = no GEE images available for that layer)")
         print()
         print("  Layers were downloaded directly to data/GEE_exports/.")

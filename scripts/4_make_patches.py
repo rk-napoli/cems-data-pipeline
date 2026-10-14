@@ -14,7 +14,8 @@ and is written at four resolutions plus the label, five files in all:
   patch_NNNN_input_10m.tif    256x256, 5 bands   S1 VV, S1 VH, NDVI, NDBI, permanent water
   patch_NNNN_input_80m.tif     32x32 , 5 bands   MERIT elevation, flowdir sin, flowdir cos, UDA, HAND
   patch_NNNN_input_160m.tif    16x16 , 2 bands   ISRIC SoilGrids v2.0 clay, sand
-  patch_NNNN_input_2560m.tif    1x1  , 2N bands  Precipitation (N) + SoilMoisture (N), N=30 default
+  patch_NNNN_input_2560m.tif    1x1  , 2N+2 bands Precipitation (N) + SoilMoisture (N), N=30 default,
+                                                 then mapping-date Precipitation and SoilMoisture
   patch_NNNN_flood_mask.tif   256x256, 1 band    CEMS flood extent (1 = flooded)
 
 The flood mask is the CEMS delineation only (flood_mask.tif from Step 3). It is
@@ -45,6 +46,7 @@ Usage
   python scripts/4_make_patches.py
 """
 
+import argparse
 import csv
 import math
 import sys
@@ -56,19 +58,12 @@ import numpy as np
 
 try:
     import rasterio
-    from rasterio.transform import from_bounds, Affine
-    from rasterio.features import rasterize as rio_rasterize
+    from rasterio.transform import Affine
     from rasterio.warp import reproject, Resampling, transform_bounds
     from rasterio.coords import BoundingBox
     from rasterio.crs import CRS
 except ImportError:
     print("ERROR: rasterio not found. Install with: pip install rasterio")
-    sys.exit(1)
-
-try:
-    import geopandas as gpd
-except ImportError:
-    print("ERROR: geopandas not found. Install with: pip install geopandas")
     sys.exit(1)
 
 import config
@@ -108,9 +103,14 @@ F_MASK  = "flood_mask.tif"
 G_PRE   = "Precipitation_*.tif"
 G_SM    = "SoilMoisture_*.tif"
 
-# Temporal band count per layer (event day excluded). Drives input_2560m width.
-N_DAYS  = config.N_DAYS_OVERRIDE.get("Precipitation", 30)
-N_2560M = 2 * N_DAYS   # precipitation days + soil-moisture days
+# Antecedent days per temporal layer. Each export holds those days plus the
+# mapping date as its last band. input_2560m keeps the antecedent days first,
+# so bands 1-2N mean the same as before, and appends the two mapping-date
+# values: 2N+1 precipitation, 2N+2 soil moisture (61 and 62 for N = 30).
+PRECIP_DAYS = config.N_DAYS_OVERRIDE.get("Precipitation", 30)
+SOIL_MOISTURE_DAYS = config.N_DAYS_OVERRIDE.get("SoilMoisture", 30)
+N_EVENT_DAY = 2
+N_2560M = PRECIP_DAYS + SOIL_MOISTURE_DAYS + N_EVENT_DAY
 
 # D8 flow direction code -> compass angle (degrees clockwise from East).
 D8_ANGLE = {1: 0, 2: 45, 4: 90, 8: 135, 16: 180, 32: 225, 64: 270, 128: 315}
@@ -125,10 +125,16 @@ EXPECTED = {
 }
 
 
-def _find_one(folder: Path, pattern: str) -> Optional[Path]:
-    """Return the single file matching a glob pattern in folder, or None."""
-    hits = sorted(folder.glob(pattern))
-    return hits[0] if hits else None
+def _find_one(folder: Path, pattern: str, expected_bands: int) -> Optional[Path]:
+    """Return a readable match with the expected band count, or None."""
+    for path in sorted(folder.glob(pattern), reverse=True):
+        try:
+            with rasterio.open(path) as src:
+                if src.count == expected_bands and src.crs is not None:
+                    return path
+        except Exception:
+            continue
+    return None
 
 
 # ─── STACK BUILDERS ───────────────────────────────────────────────────────────
@@ -233,8 +239,10 @@ def build_stack_80m(gee: Path, ref_bounds, ref_crs):
                     dst_transform=transform, dst_crs=ref_crs,
                     resampling=Resampling.nearest, src_nodata=NODATA, dst_nodata=NODATA,
                 )
-            _reproject_band(src, 3, stack[3], transform, ref_crs, Resampling.cubic)  # UDA
-            _reproject_band(src, 4, stack[4], transform, ref_crs, Resampling.cubic)  # HAND
+            # UDA and HAND jump at channels and drainage divides, where cubic
+            # overshoots into negative areas and heights: nearest, like flow dir.
+            _reproject_band(src, 3, stack[3], transform, ref_crs, Resampling.nearest)  # UDA
+            _reproject_band(src, 4, stack[4], transform, ref_crs, Resampling.nearest)  # HAND
     return stack, transform
 
 
@@ -252,27 +260,32 @@ def build_stack_160m(gee: Path, ref_bounds, ref_crs):
 
 def build_stack_2560m(gee: Path, ref_bounds, ref_crs):
     """
-    Precipitation (N_DAYS) + SoilMoisture (N_DAYS) -> (2*N_DAYS, H, W) at 2560 m.
-    Reads every band of each dated temporal file (no cap), so the patch follows
-    the configured antecedent-window length.
+    Precipitation + SoilMoisture -> (N_PRE + N_SOIL + 2, H, W) at 2560 m.
+    Each dated temporal file must hold the configured antecedent days plus the
+    mapping date as its last band. The antecedent days fill the first N_PRE +
+    N_SOIL bands; the two mapping-date bands go last.
     """
     w, h, transform = _grid(ref_bounds, RES_2560M)
     stack = np.full((N_2560M, h, w), NODATA, dtype=np.float32)
-    for pattern, base in ((G_PRE, 0), (G_SM, N_DAYS)):
-        p = _find_one(gee, pattern)
+    for k, (pattern, base, n_days) in enumerate((
+        (G_PRE, 0, PRECIP_DAYS),
+        (G_SM, PRECIP_DAYS, SOIL_MOISTURE_DAYS),
+    )):
+        p = _find_one(gee, pattern, n_days + 1)
         if p is None:
             continue
         with rasterio.open(p) as src:
-            for i in range(min(src.count, N_DAYS)):
+            for i in range(n_days):
                 _reproject_band(src, i + 1, stack[base + i], transform, ref_crs, Resampling.average)
+            _reproject_band(src, n_days + 1, stack[PRECIP_DAYS + SOIL_MOISTURE_DAYS + k],
+                            transform, ref_crs, Resampling.average)
     return stack, transform
 
 
 def build_flood_mask(gee: Path, ref_bounds, ref_crs):
     """
-    Flood mask at 10 m, CEMS delineation only. Prefer the event's flood_mask.tif
-    (produced by Step 3); fall back to rasterising flood_extent/event.shp.
-    Never merges permanent water.
+    Flood mask at 10 m, CEMS delineation only. It must have been produced by
+    Step 3; a missing label is a hard error, never an all-zero substitute.
     """
     w, h, transform = _grid(ref_bounds, RES_10M)
     mask_tif = gee / F_MASK
@@ -287,7 +300,7 @@ def build_flood_mask(gee: Path, ref_bounds, ref_crs):
                 resampling=Resampling.nearest,
             )
         return (out > 0).astype(np.uint8), transform
-    return np.zeros((h, w), dtype=np.uint8), transform
+    raise FileNotFoundError(f"required flood label is missing: {mask_tif}")
 
 
 # ─── PATCH EXTRACTION ─────────────────────────────────────────────────────────
@@ -339,13 +352,20 @@ def write_patch(stacks, transforms, ref_crs, idx, r10, c10, out_dir) -> Optional
 
     out_dir.mkdir(parents=True, exist_ok=True)
     items = [
-        (p10,   f"{name}_input_10m.tif",   t10,   c10,   r10,   "float32"),
-        (p80,   f"{name}_input_80m.tif",   t80,   c80,   r80,   "float32"),
-        (p160,  f"{name}_input_160m.tif",  t160,  c160,  r160,  "float32"),
-        (p2560, f"{name}_input_2560m.tif", t2560, c2560, r2560, "float32"),
-        (pmask, f"{name}_flood_mask.tif",  tmask, c10,   r10,   "uint8"),
+        (p10, f"{name}_input_10m.tif", t10, c10, r10, "float32",
+         ("S1_VV", "S1_VH", "NDVI", "NDBI", "PermanentWater")),
+        (p80, f"{name}_input_80m.tif", t80, c80, r80, "float32",
+         ("Elevation", "FlowDir_sin", "FlowDir_cos", "UDA", "HAND")),
+        (p160, f"{name}_input_160m.tif", t160, c160, r160, "float32",
+         ("Clay_pct", "Sand_pct")),
+        (p2560, f"{name}_input_2560m.tif", t2560, c2560, r2560, "float32",
+         tuple([f"Precipitation_day_{i + 1}" for i in range(PRECIP_DAYS)]
+               + [f"SoilMoisture_day_{i + 1}" for i in range(SOIL_MOISTURE_DAYS)]
+               + ["Precipitation_mapping_date", "SoilMoisture_mapping_date"])),
+        (pmask, f"{name}_flood_mask.tif", tmask, c10, r10, "uint8",
+         ("FloodMask",)),
     ]
-    for data, fname, base_t, coff, roff, dtype in items:
+    for data, fname, base_t, coff, roff, dtype, descriptions in items:
         t = base_t * Affine.translation(coff, roff)
         profile = {
             "driver": "GTiff", "height": data.shape[1], "width": data.shape[2],
@@ -355,6 +375,7 @@ def write_patch(stacks, transforms, ref_crs, idx, r10, c10, out_dir) -> Optional
         }
         with rasterio.open(out_dir / fname, "w", **profile) as dst:
             dst.write(data.astype(dtype))
+            dst.descriptions = descriptions
 
     # Patch bounds from its 10 m transform.
     t = t10 * Affine.translation(c10, r10)
@@ -374,10 +395,19 @@ def write_patch(stacks, transforms, ref_crs, idx, r10, c10, out_dir) -> Optional
 
 # ─── VALIDATION ───────────────────────────────────────────────────────────────
 
-def validate_patch(out_dir: Path, idx: int) -> List[Dict]:
-    """Check one patch's five files; fix NaN/Inf in place. Return issue dicts."""
+def validate_patch(out_dir: Path, idx: int, repair: bool = True) -> List[Dict]:
+    """Check one patch's five files and optionally repair NaN/Inf values."""
     issues = []
     name = f"patch_{idx:04d}"
+    footprints = {}
+    crs_values = {}
+    expected_res = {
+        "input_10m": RES_10M,
+        "input_80m": RES_80M,
+        "input_160m": RES_160M,
+        "input_2560m": RES_2560M,
+        "flood_mask": RES_10M,
+    }
     for key, (bands, H, W) in EXPECTED.items():
         fpath = out_dir / f"{name}_{key}.tif"
         is_mask = key == "flood_mask"
@@ -387,24 +417,47 @@ def validate_patch(out_dir: Path, idx: int) -> List[Dict]:
         with rasterio.open(fpath) as src:
             data = src.read().astype(np.float32)
             profile = src.profile.copy()
+            descriptions = src.descriptions
+            footprints[key] = tuple(src.bounds)
+            crs_values[key] = src.crs
+            xres, yres = src.res
         if data.shape[0] != bands:
             issues.append({"patch": idx, "file": key, "check": "band_count",
                            "detail": f"expected {bands}, got {data.shape[0]}"})
         if data.shape[1:] != (H, W):
             issues.append({"patch": idx, "file": key, "check": "shape",
                            "detail": f"expected {(H, W)}, got {tuple(data.shape[1:])}"})
+        if not (math.isclose(xres, expected_res[key], abs_tol=1e-6)
+                and math.isclose(yres, expected_res[key], abs_tol=1e-6)):
+            issues.append({"patch": idx, "file": key, "check": "resolution",
+                           "detail": f"expected {expected_res[key]} m, got {xres}x{yres}"})
         bad = ~np.isfinite(data)
         if bad.any():
             issues.append({"patch": idx, "file": key, "check": "nan_inf",
-                           "detail": f"{int(bad.sum())} non-finite -> {'0' if is_mask else NODATA}"})
-            data[bad] = 0.0 if is_mask else NODATA
-            with rasterio.open(fpath, "w", **profile) as dst:
-                dst.write(data.astype("uint8" if is_mask else "float32"))
+                           "detail": (f"{int(bad.sum())} non-finite"
+                                      + (f" -> {'0' if is_mask else NODATA}" if repair else ""))})
+            if repair:
+                data[bad] = 0.0 if is_mask else NODATA
+                with rasterio.open(fpath, "w", **profile) as dst:
+                    dst.write(data.astype("uint8" if is_mask else "float32"))
+                    dst.descriptions = descriptions
         if is_mask:
             uniq = set(np.unique(data).tolist())
             if not uniq <= {0.0, 1.0}:
                 issues.append({"patch": idx, "file": key, "check": "mask_not_binary",
                                "detail": f"values {sorted(uniq)[:5]}"})
+
+    reference_bounds = footprints.get("input_10m")
+    reference_crs = crs_values.get("input_10m")
+    if reference_bounds is not None:
+        for key, bounds in footprints.items():
+            if not all(math.isclose(a, b, abs_tol=1e-4)
+                       for a, b in zip(bounds, reference_bounds)):
+                issues.append({"patch": idx, "file": key, "check": "footprint",
+                               "detail": "does not match input_10m bounds"})
+            if crs_values[key] != reference_crs:
+                issues.append({"patch": idx, "file": key, "check": "crs",
+                               "detail": f"expected {reference_crs}, got {crs_values[key]}"})
     return issues
 
 
@@ -415,10 +468,39 @@ def find_gee_folder(folder_name: str) -> Optional[Path]:
     return p if p.exists() else None
 
 
+def load_aoi(folder_name: str, crs):
+    """
+    The product's CEMS AOI polygon in the patch CRS, or None if it is missing.
+
+    CEMS maps flood only inside this polygon, while the patches tile its whole
+    bounding box, so label 0 outside it means "not mapped", not "dry".
+    """
+    aoi_shp = ACTIVATIONS_DIR / folder_name.split("_")[0] / folder_name / "aoi" / "aoi.shp"
+    if not aoi_shp.exists():
+        return None
+    try:
+        import geopandas as gpd
+        g = gpd.read_file(aoi_shp).to_crs(crs)
+        geom = g.union_all() if hasattr(g, "union_all") else g.unary_union
+        return geom if geom.is_valid else geom.buffer(0)
+    except Exception as exc:                          # noqa: BLE001
+        print(f"    ! AOI unreadable, aoi_fraction left blank: {exc}")
+        return None
+
+
+def aoi_fraction(aoi, minx, miny, maxx, maxy):
+    """Share of the patch footprint inside the AOI polygon, 0-1, 4 decimals."""
+    if aoi is None:
+        return ""
+    from shapely.geometry import box
+    patch = box(minx, miny, maxx, maxy)
+    return round(patch.intersection(aoi).area / patch.area, 4)
+
+
 META_FIELDS  = ["patch_index", "emsr_code", "folder_name", "patch_number",
                 "crs", "bounds_minx", "bounds_miny", "bounds_maxx", "bounds_maxy",
                 "flood_pixels", "flood_fraction", "basin_id", "continent", "climate",
-                "sensor_resolution_m", "resolution_class"]
+                "sensor_resolution_m", "resolution_class", "aoi_fraction"]
 ISSUE_FIELDS = ["emsr_code", "folder_name", "patch", "file", "check", "detail"]
 
 
@@ -431,7 +513,33 @@ def _append_csv(path: Path, fields: List[str], rows: List[Dict]) -> None:
         w.writerows(rows)
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--verify", action="store_true",
+        help="validate every patch already listed in the metadata; write no rasters",
+    )
+    args = parser.parse_args(argv)
+    try:
+        config.validate_config()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # The published five-file patch schema has fixed bands from every built-in
+    # source. Layer toggles remain useful for running only the download and
+    # preprocessing stages, but Step 4 must not silently manufacture nodata
+    # placeholders for a disabled source.
+    required = ("S1", "S2_indices", "MERIT", "Soil", "ESA_PW",
+                "Precipitation", "SoilMoisture")
+    disabled = [key for key in required if not config.is_enabled(key)]
+    if disabled:
+        parser.error(
+            "Step 4 requires every built-in layer for the fixed patch schema; "
+            f"enable: {', '.join(disabled)}"
+        )
+
     print("=" * 80)
     print("  Script 4: Make patches")
     print(f"  Patch size : {PATCH_SIZE_M} m  ({PX_10M}x{PX_10M} @ 10 m), stride {STRIDE_M} m")
@@ -441,7 +549,7 @@ def main():
     config.migrate_csv_names()
 
     if not CATALOG_CSV.exists():
-        print(f"\nERROR: catalog not found: {CATALOG_CSV}\n  Run Steps 4 and 5 first.")
+        print(f"\nERROR: catalog not found: {CATALOG_CSV}\n  Run Step 3 first.")
         sys.exit(1)
 
     with open(CATALOG_CSV, newline="", encoding="utf-8") as f:
@@ -455,28 +563,57 @@ def main():
     # are recorded there (appended after all its patches are written), so a
     # crash mid-event redoes that event instead of leaving it half-patched.
     done_events = set()
+    indexed_patches: Dict[str, List[int]] = {}
     next_index = 0
     if PATCH_METADATA_CSV.exists():
         with open(PATCH_METADATA_CSV, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
                 done_events.add(r["folder_name"])
-                next_index += 1
+                indexed_patches.setdefault(r["folder_name"], []).append(
+                    int(r["patch_number"])
+                )
+                next_index = max(next_index, int(r["patch_index"]) + 1)
     if done_events:
         print(f"Resuming: {len(done_events)} events already in {PATCH_METADATA_CSV.name}")
+
+    # The documented QC file always exists, even when it contains only a header.
+    # A full --verify run replaces stale findings with the current state.
+    if args.verify or not VALIDATION_CSV.exists():
+        with open(VALIDATION_CSV, "w", newline="", encoding="utf-8") as f:
+            csv.DictWriter(f, fieldnames=ISSUE_FIELDS).writeheader()
 
     n_events = n_patches = n_issues = 0
 
     for i, row in enumerate(catalog, 1):
         folder_name = row["folder_name"]
         emsr = folder_name.split("_")[0]
+        out_dir = PATCHES_DIR / emsr / folder_name
+        if folder_name in done_events:
+            if not args.verify:
+                print(f"[{i}/{len(catalog)}] {folder_name}  -- already done, skipped")
+                continue
+            event_issues = []
+            patch_numbers = indexed_patches.get(folder_name, [])
+            for patch_number in patch_numbers:
+                for issue in validate_patch(out_dir, patch_number, repair=False):
+                    issue.update({"emsr_code": emsr, "folder_name": folder_name})
+                    event_issues.append(issue)
+            if event_issues:
+                _append_csv(VALIDATION_CSV, ISSUE_FIELDS, event_issues)
+            n_events += 1
+            n_patches += len(patch_numbers)
+            n_issues += len(event_issues)
+            print(f"[{i}/{len(catalog)}] {folder_name}  -- verified "
+                  f"{len(patch_numbers)} patches, {len(event_issues)} issue(s)")
+            continue
+
+        if args.verify:
+            print(f"[{i}/{len(catalog)}] {folder_name}  -- not in patch metadata, skipped")
+            continue
+
         gee = find_gee_folder(folder_name)
         if gee is None:
             print(f"[{i}/{len(catalog)}] {folder_name}  -- no GEE export, skipped")
-            continue
-
-        out_dir = PATCHES_DIR / emsr / folder_name
-        if folder_name in done_events:
-            print(f"[{i}/{len(catalog)}] {folder_name}  -- already done, skipped")
             continue
 
         merit = gee / F_MERIT
@@ -485,6 +622,9 @@ def main():
             continue
         with rasterio.open(merit) as src:
             ref_crs, ref_bounds = src.crs, src.bounds
+        if ref_crs is None:
+            print(f"[{i}/{len(catalog)}] {folder_name}  -- MERIT.tif has no CRS, skipped")
+            continue
         # The patch grid is defined in METRES (PATCH_SIZE_M, RES_10M...), so the
         # reference must be a projected CRS. MERIT is normally exported in the
         # event's local UTM zone, but older exports are geographic (EPSG:4326):
@@ -493,7 +633,7 @@ def main():
         if ref_crs is not None and ref_crs.is_geographic:
             lon = (ref_bounds.left + ref_bounds.right) / 2.0
             lat = (ref_bounds.bottom + ref_bounds.top) / 2.0
-            zone = int((lon + 180) // 6) + 1
+            zone = min(60, max(1, int((lon + 180) // 6) + 1))
             utm = CRS.from_epsg((32600 if lat >= 0 else 32700) + zone)
             b = transform_bounds(ref_crs, utm, *ref_bounds)
             # Snap the reprojected extent DOWN to a whole number of 10 m cells.
@@ -525,6 +665,7 @@ def main():
         mask,  tmask = build_flood_mask(gee, ref_bounds, ref_crs)
         stacks     = (s10, s80, s160, s2560, mask)
         transforms = (t10, t80, t160, t2560, tmask)
+        aoi = load_aoi(folder_name, ref_crs)
 
         grid = patch_grid(s10.shape[2], s10.shape[1])
         event_rows: List[Dict] = []
@@ -540,6 +681,8 @@ def main():
                 "climate": row.get("climate", ""),
                 "resolution_class": row.get("resolution_class", ""),
                 "sensor_resolution_m": row.get("sensor_resolution_m", ""),
+                "aoi_fraction": aoi_fraction(aoi, meta["bounds_minx"], meta["bounds_miny"],
+                                             meta["bounds_maxx"], meta["bounds_maxy"]),
             })
             for iss in validate_patch(out_dir, idx):
                 iss.update({"emsr_code": emsr, "folder_name": folder_name})
@@ -561,7 +704,8 @@ def main():
               f"[{time.time() - t0:.0f}s]", flush=True)
 
     print("\n" + "=" * 80)
-    print(f"DONE  events={n_events}  patches={n_patches}  "
+    verb = "VERIFIED" if args.verify else "DONE"
+    print(f"{verb}  events={n_events}  patches={n_patches}  "
           f"validation_issues={n_issues}")
     print(f"  metadata: {PATCH_METADATA_CSV} ({next_index} patches total)")
     print("=" * 80)
