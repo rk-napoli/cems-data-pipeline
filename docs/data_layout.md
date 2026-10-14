@@ -6,7 +6,7 @@ data/
     activations_raw/          raw Copernicus downloads
     activations_reorganized/  standardized shapefiles (aoi/, flood_extent/)
   GEE_exports/
-    {EMSR}/{folder_name}/     one folder per activation
+    {EMSR}/{folder_name}/     one folder per mapping product
       S1_VV_VH.tif                       2 bands  Sentinel-1 VV/VH
       S2_NDVI_NDBI.tif                   2 bands  NDVI + NDBI
       MERIT.tif                          4 bands  elevation, flow direction, UDA, HAND
@@ -28,8 +28,8 @@ data/
     2_gee_export_status.csv         per-layer GEE export status (Script 2)
     2_composite_registry.csv        S1/S2 composite provenance: acquisition window, cloud threshold, image count (Script 2)
     3_dataset_metadata.csv          events new in the latest run (Script 3)
-    released_events_metadata.csv    full accumulated dataset catalog, one row per event (Script 3)
-    3_missing_layers_report.csv     missing enabled layers per activation (Script 3)
+    released_events_metadata.csv    full accumulated dataset catalog, one row per mapping product (Script 3)
+    3_missing_layers_report.csv     missing enabled layers per mapping product (Script 3)
     released_patches_metadata.csv   one row per patch tile (Script 4; split added in Script 5)
     4_patch_validation_issues.csv   per-patch QC findings (Script 4)
     split_global/

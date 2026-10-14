@@ -1,10 +1,10 @@
 # FloodPULSEO
 
-**A global, multi-resolution dataset for flood prediction from hydroclimatic variables and pre-event conditions.**
+**A global, multi-resolution dataset for flood inundation prediction from hydroclimatic variables and pre-event conditions.**
 
 ## Introduction
 
-FloodPULSEO is a global satellite remote sensing dataset for deep learning (DL)-based flood extent prediction. It fuses dynamic hydroclimatic variables with static flood conditioning factors, so flood extent is predicted without relying on post-event satellite imagery. Existing flood datasets are designed mainly for segmentation of post-event imagery, which limits them wherever satellite observations of the flood are incomplete. FloodPULSEO is the first dataset developed specifically for flood extent prediction.
+FloodPULSEO is a global satellite remote sensing dataset for deep learning (DL)-based flood inundation prediction. It fuses dynamic hydroclimatic variables with static flood conditioning factors, so flood inundation is predicted without relying on post-event satellite imagery. Existing flood datasets are designed mainly for segmentation of post-event imagery, which limits them wherever satellite observations of the flood are incomplete, while datasets that integrate hydroclimatic variables, flood conditioning factors and high-resolution flood labels for flood inundation prediction have been unavailable.
 
 The dataset pairs **566,669** co-registered image patches with observed flood extents from **1,565** Copernicus Emergency Management Service (CEMS) flood mapping products, drawn from **190** rapid-mapping activations between April 2017 and December 2025 and spanning **283** river basins, six continents, and all five Köppen climate zones.
 
@@ -31,6 +31,8 @@ The dataset is delivered as patches. Each flood event is cut into square, non-ov
 
 † Not redistributed; see [MERIT data preparation](#merit-data-preparation).
 
+Bands are stored in the order listed. The released GeoTIFFs carry no band names, so a band is identified by its position; the full band order of every file is in [Data catalog and metadata](docs/dataset_catalog.md).
+
 Only the 10 m layers are kept at their native resolution, as a 256×256 grid. The other layers are resampled so they integrate into a single multi-modal stack: each file covers exactly the same 2.56 km × 2.56 km footprint, sampled to the grid that matches its resolution. All four grids share one origin and use exact 10 m, 80 m, 160 m and 2560 m pixels, so the four stacks and the label are pixel-aligned: a given position in `input_10m` maps to the containing cell of every coarser file. Precipitation and soil moisture reduce to one cell per tile, one value per day: 30 days of precipitation and 30 of soil moisture before the mapping date (the CEMS "Situation as of" date), then both on the mapping date itself, 62 bands in all. The number of days N is configurable in the pipeline, so a newly prepared dataset has 2N + 2 bands.
 
 The permanent-water band lets a model tell pre-existing water from new flooding, while the label stays the observed CEMS inundation alone. MERIT flow direction is encoded as the sine and cosine of its flow angle. Band order and units, the mapping date, the `aoi_fraction` mask for areas CEMS did not map, and how the Sentinel composites are built are in [Data catalog and metadata](docs/dataset_catalog.md).
@@ -40,6 +42,8 @@ The permanent-water band lets a model tell pre-existing water from new flooding,
 ## Setup
 
 ```bash
+git clone https://github.com/ravi-kumar-eo/FloodPULSEO-pipeline.git
+cd FloodPULSEO-pipeline
 conda create -n floodpulseo python=3.11
 conda activate floodpulseo
 pip install -r requirements.txt

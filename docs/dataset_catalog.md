@@ -8,6 +8,8 @@ An activation sometimes maps the same area on the same date more than once, as a
 
 Inputs are float32 GeoTIFFs with nodata `9999`; the label is uint8. Every file of a patch covers the same 2.56 km × 2.56 km footprint in the UTM zone of its product.
 
+The released GeoTIFFs carry no band names, so a band is identified by its position in the tables below. Files written by the current pipeline and by `MERIT_data_prep` also store band names: `S1_VV`, `S1_VH`, `NDVI`, `NDBI`, `PermanentWater` (`input_10m`); `Elevation`, `FlowDir_sin`, `FlowDir_cos`, `UDA`, `HAND` (`input_80m`); `Clay_pct`, `Sand_pct` (`input_160m`); `Precipitation_day_1` … `Precipitation_day_30`, `SoilMoisture_day_1` … `SoilMoisture_day_30`, `Precipitation_mapping_date`, `SoilMoisture_mapping_date` (`input_2560m`, where `day_1` is *t*−30 and `day_30` is *t*−1); and `FloodMask` (`flood_mask`).
+
 | File | Band | Content | Unit or values | Source (Earth Engine asset) | Native resolution | Resampling |
 |---|---:|---|---|---|---|---|
 | `input_10m` | 1 | Sentinel-1 VV backscatter, pre-event median | dB | `COPERNICUS/S1_GRD` | 10 m | cubic convolution |

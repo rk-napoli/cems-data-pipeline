@@ -2,6 +2,8 @@
 
 The seven geospatial layers are configurable in `scripts/config.py`. `LAYER_TOGGLES` enables or disables each layer, and `N_DAYS_OVERRIDE` sets the daily-series length N for the temporal layers (default 30); precipitation and soil moisture also export the mapping date as one more band. New GEE layers can be added by copying a template in `scripts/add_gee_layers.py`. The full-scene files keep their own names: `S1_VV_VH.tif`, `S2_NDVI_NDBI.tif`, `MERIT.tif`, `Soil.tif`, `ESA_WorldCover_PermanentWater.tif`, and the temporal layers carry their antecedent window in the filename, for example `Precipitation_20240714_20240813.tif`, which ends on the mapping date. `flood_mask.tif` is produced in Step 3 by rasterizing the CEMS delineation.
 
+In the pipeline and its file names, an *event* is one CEMS mapping product, one row of `released_events_metadata.csv`; in the paper, an event is a whole CEMS activation, which can contain several AOIs and mapping products.
+
 Each activation supplies two CEMS vector components: the AOI boundary (`aoi/aoi.shp`) and the flood extent (`flood_extent/event.shp`). Permanent water comes from ESA WorldCover, which covers every event.
 
 Two files configure a run, and five numbered scripts execute it in order.
@@ -11,7 +13,7 @@ Two files configure a run, and five numbered scripts execute it in order.
 | `config.py` | **Edit first.** Enable or disable layers, set the daily-series length N, set the patch size |
 | `add_gee_layers.py` | Layer registry. Copy a template here to add a custom GEE layer |
 | **1** `_download_activations.py` | Download EMSR flood activations from Copernicus, reorganize into standardized folders. `--start` / `--end` set the date range |
-| **2** `_submit_gee_tasks.py` | Download the enabled layers per activation straight into `data/GEE_exports/`. `--limit N` stops after N activations |
+| **2** `_submit_gee_tasks.py` | Download the enabled layers per mapping product straight into `data/GEE_exports/`. `--limit N` stops after N mapping products |
 | **3** `_gee_output_preprocessing.py` | Rasterize flood masks, add basin, continent, climate, area and mapping-date columns, build the catalog |
 | **4** `_make_patches.py` | Cut events into model-ready 2.56 km patch tiles and record each patch's AOI fraction |
 | **5** `_make_splits.py` | Assign the basin-, product- and activation-exclusive train/val/test split |
@@ -37,8 +39,8 @@ full record the release was built from, **2017-01-01 to 2025-12-31**. Narrow it 
 python scripts/1_download_activations.py --start 2024-01-01 --end 2024-12-31
 ```
 
-Step 2 is the long step: it downloads seven layers per activation, and a large AOI
-can take several minutes per layer. `--limit N` stops after N activations so the
+Step 2 is the long step: it downloads seven layers per mapping product, and a large AOI
+can take several minutes per layer. `--limit N` stops after N mapping products so the
 whole pipeline can be exercised before committing to a full batch.
 
 ## Try it first on a few events
@@ -69,14 +71,6 @@ constraints leave nothing to balance and everything may land in `train`. That is
 trial run, not a failure.
 
 ## Pipeline stages
-
-| Stage | Script | Main input | Main output |
-|---:|---|---|---|
-| 1 | `1_download_activations.py` | CEMS activation API and product archives | standardized AOI/flood shapefiles and activation metadata |
-| 2 | `2_submit_gee_tasks.py` | Step 1 events and Earth Engine | seven event-level GeoTIFF layers and export/composite status |
-| 3 | `3_gee_output_preprocessing.py` | GEE layers and CEMS vectors | flood masks, context fields, event catalog, missing-layer report |
-| 4 | `4_make_patches.py` | complete event layers | five aligned files per patch, patch index, raster QC report |
-| 5 | `5_make_splits.py` | event and patch metadata | basin/event-exclusive split CSVs and balance plots |
 
 ### Step 1 — CEMS acquisition
 
@@ -112,7 +106,7 @@ requests. Tiles are streamed to disk to bound RAM use on large AOIs.
 | SoilGrids v2.0 | `projects/soilgrids-isric` | 250 m | clay %, sand % |
 | Permanent water | `ESA/WorldCover/v200` | 10 m | class-80 binary mask |
 | Precipitation | `NASA/GPM_L3/IMERG_V07` | ~11 km | 31 daily totals: 30 antecedent days, then the mapping date |
-| Soil moisture | `NASA/SMAP/SPL4SMGP/008` | ~9.5 km | 31 daily means: 30 antecedent days, then the mapping date |
+| Soil moisture | `NASA/SMAP/SPL4SMGP/008` | ~9 km | 31 daily means: 30 antecedent days, then the mapping date |
 
 The two temporal layers are written as `Precipitation_<first>_<last>.tif` and
 `SoilMoisture_<first>_<last>.tif`, where `<first>` is the mapping date minus 30
@@ -128,8 +122,7 @@ layer is reported but does not.
 Step 3 merges any tiled exports, normalizes legacy filenames, rasterizes the
 CEMS flood polygon against the Sentinel-1 grid, and derives basin, continent,
 climate, AOI area, flooded area and the mapping date. An event missing its flood
-mask or another
-enabled core layer is excluded and explained in
+mask or another enabled core layer is excluded and explained in
 `3_missing_layers_report.csv`—a missing label is never converted to an all-zero
 target.
 
