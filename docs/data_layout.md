@@ -12,15 +12,15 @@ data/
       MERIT.tif                          4 bands  elevation, flow direction, UDA, HAND
       Soil.tif                           2 bands  clay + sand (ISRIC SoilGrids v2.0)
       ESA_WorldCover_PermanentWater.tif  1 band   permanent water mask (ESA WorldCover)
-      Precipitation_{first}_{last}.tif   N bands  GPM-IMERG daily (N days pre-event)
-      SoilMoisture_{first}_{last}.tif    N bands  SMAP daily (N days pre-event)
+      Precipitation_{first}_{last}.tif   N+1 bands  GPM-IMERG daily (N days pre-event, then the mapping date)
+      SoilMoisture_{first}_{last}.tif    N+1 bands  SMAP daily (N days pre-event, then the mapping date)
       flood_mask.tif                     1 band   rasterized CEMS flood extent
   patches/
     {EMSR}/{folder_name}/     2.56 km tiles, 5 GeoTIFFs per patch
       patch_NNNN_input_10m.tif      5 bands   256x256  S1 VV, S1 VH, NDVI, NDBI, permanent water
       patch_NNNN_input_80m.tif      5 bands   32x32    MERIT elev, flowdir sin/cos, UDA, HAND (rebuilt locally)
       patch_NNNN_input_160m.tif     2 bands   16x16    clay, sand
-      patch_NNNN_input_2560m.tif    2N bands  1x1      precipitation (N days) then soil moisture (N days)
+      patch_NNNN_input_2560m.tif    2N+2 bands 1x1     precipitation (N days), soil moisture (N days), then both on the mapping date
       patch_NNNN_flood_mask.tif     1 band    256x256  CEMS flood label
   metadata/
     1_activation_catalog.csv        activation catalog (Script 1)
@@ -39,3 +39,5 @@ data/
   plots/
     splits/                         split balance plots (Script 5)
 ```
+
+`{first}` is the mapping date minus N days and `{last}` the mapping date, which also ends every `{folder_name}`. With the default N = 30, the exports have 31 bands and `input_2560m` has 62.
