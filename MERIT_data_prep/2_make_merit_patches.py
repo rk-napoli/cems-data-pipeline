@@ -17,13 +17,15 @@ Each patch is 32x32 at 80 m, 5 bands, float32, nodata 9999:
   1  Elevation        MERIT elv          cubic
   2  FlowDir sin      MERIT dir -> angle nearest
   3  FlowDir cos      MERIT dir -> angle nearest
-  4  UDA              MERIT upa          cubic
-  5  HAND             MERIT hnd          cubic
+  4  UDA              MERIT upa          nearest
+  5  HAND             MERIT hnd          nearest
 
 Flow direction is stored as the sine and cosine of the D8 compass angle so that
 the discontinuity between codes 128 and 1 (315 deg and 0 deg) does not appear to
-the model as a large numeric jump. The geometry of each patch is copied from its
-input_10m partner, so the two grids share an origin exactly.
+the model as a large numeric jump. UDA and HAND are resampled nearest like flow
+direction: all three are defined along the D8 drainage network, so every 80 m
+cell takes them from the same MERIT cell. The geometry of each patch is copied
+from its input_10m partner, so the two grids share an origin exactly.
 
 Input
   merit_raw/{folder_name}/MERIT.tif                     from Step 1
@@ -117,10 +119,16 @@ def build_event_stack(merit_path: Path, crs, transform, width, height):
                 resampling=resampling, src_nodata=src_nd, dst_nodata=NODATA,
             )
 
-        # Continuous fields: cubic, matching how the released stacks were built.
+        # Elevation is a smooth surface: cubic, matching how the released stacks
+        # were built.
         warp(src.read(1).astype(np.float32), 0, Resampling.cubic)   # elevation
-        warp(src.read(3).astype(np.float32), 3, Resampling.cubic)   # UDA
-        warp(src.read(4).astype(np.float32), 4, Resampling.cubic)   # HAND
+
+        # UDA and HAND jump at channels and drainage divides. Cubic overshoots
+        # at those jumps - in the first build 15% of UDA and 3% of HAND cells
+        # came out negative - so both are resampled nearest, which keeps every
+        # value a real MERIT value.
+        warp(src.read(3).astype(np.float32), 3, Resampling.nearest)  # UDA
+        warp(src.read(4).astype(np.float32), 4, Resampling.nearest)  # HAND
 
         # Direction is converted to sin/cos BEFORE reprojection, and resampled
         # nearest: interpolating the raw powers-of-two codes would invent
@@ -167,6 +175,35 @@ def event_grid_from_patches(patch_files):
     height = int(round((maxy - miny) / RES_80M))
     transform = Affine(RES_80M, 0.0, minx, 0.0, -RES_80M, maxy)
     return crs, transform, width, height, (minx, maxy)
+
+
+def _validate_output(path: Path, expected: np.ndarray, expected_crs,
+                     expected_transform) -> str | None:
+    """Return a concise problem description, or None for an exact-enough match."""
+    try:
+        with rasterio.open(path) as src:
+            if src.count != 5 or (src.height, src.width) != (PX_80M, PX_80M):
+                return (f"wrong shape/bands: {src.count}x{src.height}x{src.width}, "
+                        f"expected 5x{PX_80M}x{PX_80M}")
+            if src.dtypes != ("float32",) * 5:
+                return f"wrong dtype(s): {src.dtypes}, expected float32"
+            if src.crs != expected_crs:
+                return f"wrong CRS: {src.crs}, expected {expected_crs}"
+            if not src.transform.almost_equals(expected_transform):
+                return "wrong grid transform"
+            if src.nodata != NODATA:
+                return f"wrong nodata: {src.nodata}, expected {NODATA}"
+            actual = src.read()
+    except Exception as exc:                          # noqa: BLE001
+        return f"unreadable GeoTIFF: {exc}"
+
+    if not np.isfinite(actual).all():
+        return "contains NaN or infinite values"
+    if not np.allclose(actual, expected.astype(np.float32),
+                       rtol=1e-6, atol=1e-5, equal_nan=False):
+        diff = np.abs(actual.astype(np.float64) - expected.astype(np.float64))
+        return f"values differ from regenerated MERIT tile (max diff {diff.max():.6g})"
+    return None
 
 
 def process_event(merit_path: Path, event_dir: Path, verify: bool) -> tuple:
@@ -216,25 +253,39 @@ def process_event(merit_path: Path, event_dir: Path, verify: bool) -> tuple:
                 f"{PX_80M}x{PX_80M}, skipped")
             continue
         out_path = event_dir / f"patch_{idx:04d}_input_80m.tif"
+        out_transform = transform * Affine.translation(col, row)
 
         if verify:
-            if out_path.exists():
-                written += 1
-            else:
+            if not out_path.exists():
                 problems += 1
                 log(f"    patch {idx:04d}: input_80m missing")
+                continue
+            problem = _validate_output(out_path, tile, crs, out_transform)
+            if problem:
+                problems += 1
+                log(f"    patch {idx:04d}: {problem}")
+            else:
+                written += 1
             continue
 
         profile = {
             "driver": "GTiff", "height": PX_80M, "width": PX_80M, "count": 5,
             "dtype": "float32", "crs": crs,
-            "transform": transform * Affine.translation(col, row),
+            "transform": out_transform,
             "compress": "lzw", "nodata": NODATA,
         }
-        with rasterio.open(out_path, "w", **profile) as dst:
+        part = out_path.with_name(out_path.stem + ".part" + out_path.suffix)
+        with rasterio.open(part, "w", **profile) as dst:
             dst.write(tile.astype(np.float32))
             dst.descriptions = ("Elevation", "FlowDir_sin", "FlowDir_cos",
                                 "UDA", "HAND")
+        problem = _validate_output(part, tile, crs, out_transform)
+        if problem:
+            part.unlink(missing_ok=True)
+            problems += 1
+            log(f"    patch {idx:04d}: generated file failed validation: {problem}")
+            continue
+        part.replace(out_path)
         written += 1
 
     return written, problems, None
@@ -252,6 +303,11 @@ def main() -> None:
     ap.add_argument("--verify", action="store_true",
                     help="report what is missing without writing anything")
     args = ap.parse_args()
+
+    if not args.merit.is_dir():
+        sys.exit(f"ERROR: MERIT directory does not exist: {args.merit}")
+    if not args.patches.is_dir():
+        sys.exit(f"ERROR: patches directory does not exist: {args.patches}")
 
     events = sorted(d for d in args.merit.iterdir() if d.is_dir())
     if args.only:

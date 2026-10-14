@@ -42,7 +42,6 @@ failed one retries only what failed.
 
 import argparse
 import csv
-import math
 import sys
 import time
 from pathlib import Path
@@ -76,10 +75,23 @@ MERIT_NATIVE_DEG = 0.0008108108108108108
 # the footprint past the AOI, so it does not disturb the edge behaviour above.
 MAX_TILE_PX = 4000
 TILE_OVERLAP_M = 4 * MERIT_NATIVE_M
+TILE_OVERLAP_PX = 4
 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def is_valid_merit(path: Path) -> bool:
+    """A resumable download is complete only if GDAL can read all four bands."""
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        import rasterio
+        with rasterio.open(path) as src:
+            return src.count == len(MERIT_BANDS) and src.crs is not None
+    except Exception:
+        return False
 
 
 def read_events(csv_path: Path, only: list) -> list:
@@ -219,29 +231,60 @@ def fetch_merit(ee, row: dict, dest: Path) -> str:
             # mosaic edge stays exactly where an untiled download would put it.
             sub_minx = max(minx, tx0 - TILE_OVERLAP_M)
             sub_maxy = min(maxy, ty1 + TILE_OVERLAP_M)
+            sub_dims = None
+            if dims is not None:
+                # Geographic exports must stay on the exact stored pixel grid.
+                # `scale` is interpreted as metres by Earth Engine, so using it
+                # here would corrupt a tiled EPSG:4326 download.
+                c0 = max(0, ix * MAX_TILE_PX - TILE_OVERLAP_PX)
+                c1 = min(width_px, (ix + 1) * MAX_TILE_PX + TILE_OVERLAP_PX)
+                r0 = max(0, iy * MAX_TILE_PX - TILE_OVERLAP_PX)
+                r1 = min(height_px, (iy + 1) * MAX_TILE_PX + TILE_OVERLAP_PX)
+                sub_minx = minx + c0 * scale
+                sub_maxy = maxy - r0 * scale
+                sub_maxx = minx + c1 * scale
+                sub_miny = maxy - r1 * scale
+                sub_dims = [c1 - c0, r1 - r0]
+            else:
+                sub_maxx = min(maxx, tx0 + step_x + TILE_OVERLAP_M)
+                sub_miny = max(miny, ty1 - step_y - TILE_OVERLAP_M)
             sub = ee.Geometry.Rectangle(
-                [sub_minx,
-                 max(miny, ty1 - step_y - TILE_OVERLAP_M),
-                 min(maxx, tx0 + step_x + TILE_OVERLAP_M),
-                 sub_maxy],
-                proj=ee.Projection(crs), geodesic=False, evenOdd=True,
+                [sub_minx, sub_miny, sub_maxx, sub_maxy],
+                proj=ee.Projection(export_crs), geodesic=False, evenOdd=True,
             )
             tile_path = tmp_dir / f"tile_{iy}_{ix}.tif"
-            _download_region(ee, image, sub, export_crs, scale, tile_path)
+            _download_region(ee, image, sub, export_crs, scale, tile_path, sub_dims)
             tiles.append(tile_path)
 
-    srcs = [rasterio.open(t) for t in tiles]
-    mosaic, transform = merge(srcs)
-    profile = srcs[0].profile.copy()
-    profile.update(height=mosaic.shape[1], width=mosaic.shape[2],
-                   transform=transform, compress="lzw")
-    with rasterio.open(dest, "w", **profile) as dst:
-        dst.write(mosaic)
-    for s in srcs:
-        s.close()
-    for t in tiles:
-        t.unlink()
-    tmp_dir.rmdir()
+    merged_tmp = dest.with_name(dest.stem + ".part" + dest.suffix)
+    srcs = []
+    try:
+        srcs = [rasterio.open(t) for t in tiles]
+        mosaic, transform = merge(srcs)
+        profile = srcs[0].profile.copy()
+        profile.update(height=mosaic.shape[1], width=mosaic.shape[2],
+                       transform=transform, compress="lzw")
+        with rasterio.open(merged_tmp, "w", **profile) as dst:
+            dst.write(mosaic)
+        if not is_valid_merit(merged_tmp):
+            raise RuntimeError("merged MERIT GeoTIFF failed validation")
+        merged_tmp.replace(dest)
+    except Exception:
+        merged_tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        for src in srcs:
+            src.close()
+
+    # Keep the downloaded source tiles until the merged file has passed its
+    # validation and been atomically installed. A failed merge is therefore
+    # safely resumable without leaving a corrupt file that looks complete.
+    for tile_path in tiles:
+        tile_path.unlink(missing_ok=True)
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
     return f"{n_x * n_y} tiles, {width_px}x{height_px} px"
 
 
@@ -260,15 +303,30 @@ def _download_region(ee, image, region, crs, scale, dest: Path, dims=None) -> No
     else:
         params["scale"] = scale
     last = None
+    part = dest.with_name(dest.stem + ".part" + dest.suffix)
     for attempt in range(5):
         try:
             url = image.getDownloadURL(params)
-            resp = requests.get(url, timeout=600)
+            resp = requests.get(url, stream=True, timeout=600)
             resp.raise_for_status()
-            dest.write_bytes(resp.content)
+            expected = int(resp.headers.get("Content-Length", 0))
+            received = 0
+            with open(part, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+                        received += len(chunk)
+            if expected and received != expected:
+                raise IOError(
+                    f"truncated response: expected {expected} bytes, got {received}"
+                )
+            if not is_valid_merit(part):
+                raise IOError("downloaded file is not a readable four-band MERIT GeoTIFF")
+            part.replace(dest)
             return
         except Exception as exc:                      # noqa: BLE001 - EE raises broadly
             last = exc
+            part.unlink(missing_ok=True)
             # Rate limits and transient 5xx are worth backing off on; a bad
             # region or a missing asset will simply fail again and surface.
             time.sleep(2 ** attempt)
@@ -307,10 +365,13 @@ def main() -> None:
     for i, row in enumerate(events, 1):
         name = row["folder_name"]
         dest = args.out / name / "MERIT.tif"
-        if dest.exists() and dest.stat().st_size > 0:
+        if is_valid_merit(dest):
             log(f"[{i}/{len(events)}] {name}  -- already downloaded, skipped")
             skipped += 1
             continue
+        if dest.exists():
+            log(f"[{i}/{len(events)}] {name}  -- corrupt/incomplete file, retrying")
+            dest.unlink()
         t0 = time.time()
         try:
             how = fetch_merit(ee, row, dest)
