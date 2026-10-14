@@ -24,7 +24,16 @@ Inputs are float32 GeoTIFFs with nodata `9999`; the label is uint8. Every file o
 | | 31–60, 62 | daily surface soil moisture | m³/m³ | `NASA/SMAP/SPL4SMGP/008` | ~9 km | area-weighted mean |
 | `flood_mask` | 1 | CEMS flood delineation, rasterised | 0 or 1 | CEMS Rapid Mapping | 0.2–15 m reference imagery | nearest neighbour |
 
-The band order of `input_2560m` and the definition of the mapping date are in the [README](../README.md#data-description). Precipitation is the daily total of the 48 half-hourly IMERG values; soil moisture is the daily mean of the eight 3-hourly SMAP L4 values. SoilGrids stores g/kg, which the pipeline divides by 10 to give percent; SoilGrids masks water, so soil cells over water are nodata. MERIT flow-direction cells that are not one of the eight D8 codes (ocean, river mouths, inland depressions) are nodata in both encoded bands.
+Every patch belongs to one mapping product, and its **mapping date** *t* is the CEMS "Situation as of" date: the acquisition date of the image the flood was delineated from. `input_2560m` holds one value per UTC day:
+
+| `input_2560m` bands | Content |
+|---|---|
+| 1–30 | daily precipitation (mm/day), days *t*−30 … *t*−1, oldest first |
+| 31–60 | daily surface soil moisture (m³/m³), days *t*−30 … *t*−1, oldest first |
+| 61 | precipitation on the mapping date *t* |
+| 62 | soil moisture on the mapping date *t* |
+
+Bands 61–62 cover the whole mapping day, so they can include rain that fell after the reference image was acquired; leave them out for strictly pre-event prediction. Precipitation is the daily total of the 48 half-hourly IMERG values; soil moisture is the daily mean of the eight 3-hourly SMAP L4 values. SoilGrids stores g/kg, which the pipeline divides by 10 to give percent; SoilGrids masks water, so soil cells over water are nodata. MERIT flow-direction cells that are not one of the eight D8 codes (ocean, river mouths, inland depressions) are nodata in both encoded bands.
 
 **Pre-event composites.** Sentinel-1 is the median of all IW scenes with VV and VH, from either orbit direction, acquired in the 15 days before the mapping date. Where that leaves less than 99 % of the AOI covered, the window is extended to 30, 45 and then 60 days, each longer window only filling the remaining gaps. Sentinel-2 is the median of the surface-reflectance scenes of the 30 days before the mapping date with less than 30 % cloudy pixels; the indices are computed from the median bands. The cloud limit, which applies per scene since there is no pixel-level cloud mask, is relaxed to 40, 50, 60 and 70 % until 98 % of the AOI is covered, and gaps that remain are filled from the same 30-day window one year earlier. A product whose Sentinel-1 or Sentinel-2 composite still falls short of these coverages is excluded. The pipeline records the window, cloud limit, image count and any previous-year fill of every composite in `2_composite_registry.csv`.
 
@@ -67,7 +76,7 @@ The resolution class uses the spatial resolution of the reference image only. It
 | `split` | `train`, `val` or `test` |
 | `aoi_fraction` | share of the patch footprint inside the product's CEMS AOI polygon, 0–1, four decimals; 0 means the label was never mapped there |
 
-Overall 52.3 % of patch area lies outside the AOIs: 45.8 % of patches are entirely outside their AOI and 39.6 % entirely inside.
+CEMS maps flood only inside each product's AOI polygon, but the patches tile the polygon's whole bounding box, so a label of 0 outside the polygon means *not mapped*, not *dry*. Overall 52.3 % of patch area lies outside the AOIs: 45.8 % of patches are entirely outside their AOI and 39.6 % entirely inside. Use `aoi_fraction`, or the AOI polygons in the annotation archives, to restrict training and evaluation to the mapped area.
 
 ## Splits
 
