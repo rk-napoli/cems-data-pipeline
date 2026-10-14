@@ -8,8 +8,6 @@ An activation sometimes maps the same area on the same date more than once, as a
 
 Inputs are float32 GeoTIFFs with nodata `9999`; the label is uint8. Every file of a patch covers the same 2.56 km × 2.56 km footprint in the UTM zone of its product.
 
-The released GeoTIFFs carry no band names, so a band is identified by its position in the tables below. Files written by the current pipeline and by `MERIT_data_prep` also store band names: `S1_VV`, `S1_VH`, `NDVI`, `NDBI`, `PermanentWater` (`input_10m`); `Elevation`, `FlowDir_sin`, `FlowDir_cos`, `UDA`, `HAND` (`input_80m`); `Clay_pct`, `Sand_pct` (`input_160m`); `Precipitation_day_1` … `Precipitation_day_30`, `SoilMoisture_day_1` … `SoilMoisture_day_30`, `Precipitation_mapping_date`, `SoilMoisture_mapping_date` (`input_2560m`, where `day_1` is *t*−30 and `day_30` is *t*−1); and `FloodMask` (`flood_mask`).
-
 | File | Band | Content | Unit or values | Source (Earth Engine asset) | Native resolution | Resampling |
 |---|---:|---|---|---|---|---|
 | `input_10m` | 1 | Sentinel-1 VV backscatter, pre-event median | dB | `COPERNICUS/S1_GRD` | 10 m | cubic convolution |
@@ -38,6 +36,29 @@ Every patch belongs to one mapping product, and its **mapping date** *t* is the 
 Bands 61–62 cover the whole mapping day, so they can include rain that fell after the reference image was acquired; leave them out for strictly pre-event prediction. Precipitation is the daily total of the 48 half-hourly IMERG values; soil moisture is the daily mean of the eight 3-hourly SMAP L4 values. SoilGrids stores g/kg, which the pipeline divides by 10 to give percent; SoilGrids masks water, so soil cells over water are nodata. MERIT flow-direction cells that are not one of the eight D8 codes (ocean, river mouths, inland depressions) are nodata in both encoded bands.
 
 **Pre-event composites.** Sentinel-1 is the median of all IW scenes with VV and VH, from either orbit direction, acquired in the 15 days before the mapping date. Where that leaves less than 99 % of the AOI covered, the window is extended to 30, 45 and then 60 days, each longer window only filling the remaining gaps. Sentinel-2 is the median of the surface-reflectance scenes of the 30 days before the mapping date with less than 30 % cloudy pixels; the indices are computed from the median bands. The cloud limit, which applies per scene since there is no pixel-level cloud mask, is relaxed to 40, 50, 60 and 70 % until 98 % of the AOI is covered, and gaps that remain are filled from the same 30-day window one year earlier. A product whose Sentinel-1 or Sentinel-2 composite still falls short of these coverages is excluded. The pipeline records the window, cloud limit, image count and any previous-year fill of every composite in `2_composite_registry.csv`.
+
+## Band statistics
+
+Statistics of every input band over the train split (381,694 patches), for normalising the inputs. Nodata cells (`9999`) are left out of the mean, standard deviation and percentiles; the last column is their share of all cells. The 30 daily bands of precipitation and of soil moisture are pooled, since each holds the same variable. `input_80m` is as built by `MERIT_data_prep`.
+
+| File | Band | Content | Unit | Mean | Std | 1st percentile | 99th percentile | Nodata |
+|---|---:|---|---|---:|---:|---:|---:|---:|
+| `input_10m` | 1 | Sentinel-1 VV | dB | −10.41 | 3.85 | −22.90 | −2.24 | 1.92 % |
+| | 2 | Sentinel-1 VH | dB | −17.43 | 5.13 | −37.01 | −9.56 | 1.92 % |
+| | 3 | NDVI | – | 0.480 | 0.325 | −0.506 | 0.910 | 1.80 % |
+| | 4 | NDBI | – | −0.203 | 0.210 | −0.791 | 0.239 | 1.80 % |
+| | 5 | permanent water | 0 or 1 | 0.068 | 0.251 | 0 | 1 | 0 % |
+| `input_80m` | 1 | elevation | m | 279 | 452 | 0 | 1,997 | 0.01 % |
+| | 2 | flow direction, sine | – | −0.032 | 0.714 | −1.000 | 1.000 | 3.50 % |
+| | 3 | flow direction, cosine | – | 0.036 | 0.698 | −1.000 | 1.000 | 3.50 % |
+| | 4 | upstream drainage area (UDA) | km² | 101.5 | 5,883.4 | 0.0 | 52.4 | 0.01 % |
+| | 5 | height above nearest drainage (HAND) | m | 22.5 | 54.0 | 0.0 | 269.2 | 0.01 % |
+| `input_160m` | 1 | clay | % | 23.4 | 8.9 | 5.9 | 43.9 | 11.51 % |
+| | 2 | sand | % | 40.6 | 16.6 | 10.6 | 78.3 | 11.51 % |
+| `input_2560m` | 1–30 | precipitation, days *t*−30 … *t*−1 | mm/day | 8.08 | 20.95 | 0.00 | 103.40 | 0 % |
+| | 31–60 | soil moisture, days *t*−30 … *t*−1 | m³/m³ | 0.284 | 0.117 | 0.052 | 0.720 | 1.76 % |
+| | 61 | precipitation on *t* | mm/day | 6.39 | 18.96 | 0.00 | 94.57 | 0 % |
+| | 62 | soil moisture on *t* | m³/m³ | 0.312 | 0.105 | 0.090 | 0.742 | 1.76 % |
 
 ## Event metadata
 

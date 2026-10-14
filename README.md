@@ -31,8 +31,6 @@ The dataset is delivered as patches. Each flood event is cut into square, non-ov
 
 † Not redistributed; see [MERIT data preparation](#merit-data-preparation).
 
-Bands are stored in the order listed. The released GeoTIFFs carry no band names, so a band is identified by its position; the full band order of every file is in [Data catalog and metadata](docs/dataset_catalog.md).
-
 Only the 10 m layers are kept at their native resolution, as a 256×256 grid. The other layers are resampled so they integrate into a single multi-modal stack: each file covers exactly the same 2.56 km × 2.56 km footprint, sampled to the grid that matches its resolution. All four grids share one origin and use exact 10 m, 80 m, 160 m and 2560 m pixels, so the four stacks and the label are pixel-aligned: a given position in `input_10m` maps to the containing cell of every coarser file. Precipitation and soil moisture reduce to one cell per tile, one value per day: 30 days of precipitation and 30 of soil moisture before the mapping date (the CEMS "Situation as of" date), then both on the mapping date itself, 62 bands in all. The number of days N is configurable in the pipeline, so a newly prepared dataset has 2N + 2 bands.
 
 The permanent-water band lets a model tell pre-existing water from new flooding, while the label stays the observed CEMS inundation alone. MERIT flow direction is encoded as the sine and cosine of its flow angle. Band order and units, the mapping date, the `aoi_fraction` mask for areas CEMS did not map, and how the Sentinel composites are built are in [Data catalog and metadata](docs/dataset_catalog.md).
