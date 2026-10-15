@@ -133,10 +133,10 @@ import math
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from concurrent.futures import TimeoutError as FuturesTimeout
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -205,42 +205,22 @@ def tile_size(n_bands: int) -> int:
     return max(TILE_MIN, min(TILE_MAX, side))
 
 
-# Wall-clock cap for the tiled-download phase (as_completed timeout).
-#
-# The budget SCALES WITH THE TILE COUNT: a fixed cap silently truncates large
-# AOIs, because the whole layer is abandoned when the clock runs out no matter
-# how many tiles were still in flight. A 26126x30534 px AOI is 780 tiles, which
-# cannot finish inside a flat 600 s at MAX_WORKERS=3 — that is how several
-# events ended up with S1/S2 (and therefore flood_mask) covering only a corner
-# of their AOI. Budget = SECONDS_PER_TILE per tile per worker, floored at
-# LAYER_DEADLINE_MIN so small layers still fail fast on a genuinely wedged tile.
-#
-# SECONDS_PER_TILE is the MEASURED SUSTAINED rate — wall-clock seconds per tile
-# for the whole layer, ALREADY NET OF PARALLELISM. Do not divide it by the
-# worker count: 24 tiles at 1664 px with 8 workers took 254 s = 10.6 s/tile
-# sustained, versus ~4 s/tile in a short burst, because GEE throttles sustained
-# concurrent rendering. Budgeting from the burst rate under-budgets ~4x and the
-# layer is abandoned half-finished. 16 s carries the slow tail over 10.6 s.
-LAYER_DEADLINE_MIN = 600
-SECONDS_PER_TILE = 16.0
+# A layer is abandoned only when it STALLS, never because it is slow. Every tile
+# request stamps the time of its last progress (request issued, bytes received);
+# a tile with no progress for TILE_STALL_SECONDS is wedged (a hung
+# getDownloadURL or a dead socket), and the whole layer is then abandoned and
+# retried on the next run. A wall-clock budget per layer abandoned large S1/S2
+# layers on slow connections while their data was still arriving, and every
+# rerun hit the same limit again. TILE_STALL_SECONDS stays above one
+# SOCKET_TIMEOUT plus the longest retry back-off, so a slow but live request is
+# never mistaken for a hang.
+TILE_STALL_SECONDS = 900
 LAYER_DEADLINE_MAX = 21600          # 6 h — a real hang, not a big AOI
-# Extra head-room for the SIGALRM backstop covering the WHOLE download_image
-# call, including bandNames().getInfo() and any getDownloadURL that hangs BEFORE
-# the executor — those are outside the as_completed timeout and would otherwise
-# wedge the run forever. Larger than the layer deadline so the finer
-# as_completed timeout always wins first.
-HARD_DEADLINE_MARGIN = 90
-
-
-def layer_deadline(n_tiles: int) -> int:
-    """
-    Wall-clock budget for a tiled layer download, in seconds.
-
-    SECONDS_PER_TILE is a sustained, post-parallelism rate, so the estimate is
-    simply rate x tiles — no division by the worker count.
-    """
-    est = SECONDS_PER_TILE * n_tiles
-    return int(min(LAYER_DEADLINE_MAX, max(LAYER_DEADLINE_MIN, est)))
+SOCKET_TIMEOUT = 300                # no byte for this long -> retry the tile
+READ_CHUNK = 256 * 1024
+# Earth Engine calls (getInfo, getDownloadURL) have no timeout of their own and
+# can hang server-side; main() sets this deadline on every one of them.
+EE_REQUEST_DEADLINE_MS = 600_000
 
 
 # 8 parallel tile requests. Measured on a real AOI: 1 worker 19.6 s/tile,
@@ -251,6 +231,10 @@ RETRIES = 5
 
 
 class _HardTimeout(Exception):
+    pass
+
+
+class _Cancelled(Exception):
     pass
 
 
@@ -265,27 +249,49 @@ def dims_from_bounds(minx: float, miny: float, maxx: float, maxy: float,
             int(round((maxy - miny) / pixel)))
 
 
-def _fetch_tile(image, bands, tf: list, col0: int, row0: int, w: int, h: int):
+def _fetch_tile(image, bands, tf: list, col0: int, row0: int, w: int, h: int,
+                progress: dict, cancel: threading.Event):
     """One tiled getDownloadURL request; returns (col0, row0, array)."""
+    key = (col0, row0)
     tile_tf = [tf[0], tf[1], tf[2] + col0 * tf[0],
                tf[3], tf[4], tf[5] + row0 * tf[4]]
-    # getDownloadURL() must be INSIDE the retry loop: it is itself a server call
-    # and returns 503 when GEE is busy. Retrying only urlopen() leaves that case
-    # unhandled, and one 503 then kills a layer that is 20 minutes in — the URL
-    # is also short-lived, so a stale one cannot be reused across a long backoff.
-    for attempt in range(RETRIES):
-        try:
-            url = image.select(bands).getDownloadURL({
-                "crs": "EPSG:4326", "crs_transform": tile_tf,
-                "dimensions": [w, h], "format": "GEO_TIFF"})
-            with urllib.request.urlopen(url, timeout=300) as r:
-                buf = r.read()
-            with rasterio.open(io.BytesIO(buf)) as src:
-                return col0, row0, src.read()
-        except Exception:
-            if attempt == RETRIES - 1:
+    try:
+        # getDownloadURL() must be INSIDE the retry loop: it is itself a server
+        # call and returns 503 when GEE is busy. Retrying only urlopen() leaves
+        # that case unhandled, and one 503 then kills a layer that is 20 minutes
+        # in — the URL is also short-lived, so a stale one cannot be reused
+        # across a long backoff.
+        for attempt in range(RETRIES):
+            if cancel.is_set():
+                raise _Cancelled()
+            progress[key] = time.monotonic()
+            try:
+                url = image.select(bands).getDownloadURL({
+                    "crs": "EPSG:4326", "crs_transform": tile_tf,
+                    "dimensions": [w, h], "format": "GEO_TIFF"})
+                progress[key] = time.monotonic()
+                parts = []
+                with urllib.request.urlopen(url, timeout=SOCKET_TIMEOUT) as r:
+                    while True:
+                        if cancel.is_set():
+                            raise _Cancelled()
+                        chunk = r.read(READ_CHUNK)
+                        if not chunk:
+                            break
+                        parts.append(chunk)
+                        progress[key] = time.monotonic()
+                with rasterio.open(io.BytesIO(b"".join(parts))) as src:
+                    return col0, row0, src.read()
+            except _Cancelled:
                 raise
-            time.sleep(15 * (attempt + 1))
+            except Exception:
+                if attempt == RETRIES - 1:
+                    raise
+                progress[key] = time.monotonic()
+                if cancel.wait(15 * (attempt + 1)):
+                    raise _Cancelled()
+    finally:
+        progress.pop(key, None)
 
 
 def download_image(image, crs_transform: list, width: int, height: int,
@@ -299,25 +305,35 @@ def download_image(image, crs_transform: list, width: int, height: int,
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp.tif")
     ex = None
-    # Band count decides the legal tile size, so resolve it before tiling.
-    if band_names is None:
-        band_names = image.bandNames().getInfo()
-    tile = tile_size(len(band_names))
-    jobs = [(c, r, min(tile, width - c), min(tile, height - r))
-            for r in range(0, height, tile) for c in range(0, width, tile)]
-    deadline = layer_deadline(len(jobs))
+    cancel = threading.Event()
+    progress: Dict[Tuple[int, int], float] = {}
 
-    # SIGALRM backstop — main-thread only, which is where the caller invokes this.
-    # Guarantees the call returns within the budget even if getInfo /
-    # getDownloadURL hang before the executor's own as_completed timeout applies.
+    def _stop_workers():
+        # Tell running tiles to stop at their next chunk and drop queued ones,
+        # so an abandoned layer neither keeps downloading in the background
+        # nor holds the process open at exit.
+        cancel.set()
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    # SIGALRM backstop for the one Earth Engine call made on this thread (the
+    # band names); the tile requests run in workers and are watched below.
     have_alarm = hasattr(signal, "SIGALRM")
     prev_handler = signal.signal(signal.SIGALRM, _on_alarm) if have_alarm else None
-    if have_alarm:
-        signal.alarm(deadline + HARD_DEADLINE_MARGIN)
     try:
+        # Band count decides the legal tile size, so resolve it before tiling.
+        if band_names is None:
+            if have_alarm:
+                signal.alarm(TILE_STALL_SECONDS)
+            band_names = image.bandNames().getInfo()
+            if have_alarm:
+                signal.alarm(0)
+        tile = tile_size(len(band_names))
+        jobs = [(c, r, min(tile, width - c), min(tile, height - r))
+                for r in range(0, height, tile) for c in range(0, width, tile)]
         img = image.unmask(NODATA)  # only fills still-masked pixels
         if len(jobs) > 200:
-            print(f"        ({len(jobs)} tiles @{tile}px, budget {deadline // 60} min)")
+            print(f"        ({len(jobs)} tiles @{tile}px)")
         tf = Affine(*crs_transform[:2], crs_transform[2],
                     *crs_transform[3:5], crs_transform[5])
         prof = dict(driver="GTiff", dtype="float32", count=len(band_names),
@@ -327,14 +343,17 @@ def download_image(image, crs_transform: list, width: int, height: int,
         # Write each tile as it arrives instead of retaining the entire scene in
         # RAM.  A 26k x 30k two-band activation otherwise consumes >6 GiB for
         # this one array and was the main source of apparent stalls/OOM kills.
-        timed_out = False
+        failure = None
+        t0 = time.monotonic()
         with rasterio.open(tmp, "w", **prof) as dst:
             dst.descriptions = tuple(band_names)
             ex = ThreadPoolExecutor(max_workers=MAX_WORKERS)
-            futs = [ex.submit(_fetch_tile, img, band_names, crs_transform, *j)
-                    for j in jobs]
-            try:
-                for fut in as_completed(futs, timeout=deadline):
+            pending = {ex.submit(_fetch_tile, img, band_names, crs_transform,
+                                 *j, progress, cancel) for j in jobs}
+            while pending:
+                done, pending = wait(pending, timeout=30,
+                                     return_when=FIRST_COMPLETED)
+                for fut in done:
                     col0, row0, data = fut.result()
                     if data.shape[0] != len(band_names):
                         raise ValueError(
@@ -345,16 +364,22 @@ def download_image(image, crs_transform: list, width: int, height: int,
                         data.astype(np.float32, copy=False),
                         window=Window(col0, row0, data.shape[2], data.shape[1]),
                     )
+                now = time.monotonic()
+                if any(now - t > TILE_STALL_SECONDS
+                       for t in list(progress.values())):
+                    failure = (f"a tile made no progress for "
+                               f"{TILE_STALL_SECONDS}s")
+                    break
+                if now - t0 > LAYER_DEADLINE_MAX:
+                    failure = f"not finished after {LAYER_DEADLINE_MAX // 3600} h"
+                    break
+            if failure is None:
                 ex.shutdown(wait=True)
                 ex = None
-            except FuturesTimeout:
-                # A tile is wedged (hung getDownloadURL / stalled socket).
-                ex.shutdown(wait=False, cancel_futures=True)
-                ex = None
-                print(f"        ✗ direct download timed out after {deadline}s "
-                      f"(layer abandoned)")
-                timed_out = True
-        if timed_out:
+        if failure is not None:
+            _stop_workers()
+            print(f"        ✗ direct download stalled: {failure} "
+                  f"(layer abandoned, retried on the next run)")
             # Unlink only after GDAL has closed the dataset. This also works on
             # Windows, where an open file cannot be removed.
             tmp.unlink(missing_ok=True)
@@ -362,18 +387,15 @@ def download_image(image, crs_transform: list, width: int, height: int,
         tmp.rename(out_path)
         return True
     except _HardTimeout:
-        # A call hung before/around the executor (e.g. getInfo). Abandon so the
-        # caller moves on instead of the whole pipeline wedging on one activation.
-        if ex is not None:
-            ex.shutdown(wait=False, cancel_futures=True)
+        # The band-name request hung. Abandon so the caller moves on instead of
+        # the whole pipeline wedging on one product.
+        _stop_workers()
         print(f"        ✗ direct download hard-timeout after "
-              f"{deadline + HARD_DEADLINE_MARGIN}s "
-              f"(pre-download hang, abandoned)")
+              f"{TILE_STALL_SECONDS}s (pre-download hang, abandoned)")
         tmp.unlink(missing_ok=True)
         return False
     except Exception as e:
-        if ex is not None:
-            ex.shutdown(wait=False, cancel_futures=True)
+        _stop_workers()
         print(f"        ✗ direct download failed: {e}")
         tmp.unlink(missing_ok=True)
         return False
@@ -841,6 +863,17 @@ def calculate_coverage(image, aoi):
     return 0.0
 
 
+def _retry_later(layer: str):
+    """
+    Composite result when an Earth Engine request failed along the way. The
+    shortfall may be the failure rather than missing imagery, so the layer is
+    left pending and retried on the next run instead of being marked NA, which
+    would exclude the product for good.
+    """
+    print(f"        {layer}   ! An Earth Engine request failed - left pending, retried on the next run")
+    return None, {"retry": True}
+
+
 def build_s1(region, event_date: date):
     """
     Sentinel-1 IW VV/VH median composite with iterative coverage checking.
@@ -884,6 +917,7 @@ def build_s1(region, event_date: date):
     s1_coverage = 0.0
     used_window = None
     n_images_used = 0
+    had_error = False   # an Earth Engine request failed: retry, never mark NA
 
     for window_days in S1_WINDOWS:
         print(f"        S1   → Window {window_days} days: ", end="")
@@ -917,6 +951,7 @@ def build_s1(region, event_date: date):
 
         except Exception as e:
             print(f"Failed to calculate coverage: {e}")
+            had_error = True
             # Keep building composites even if coverage check fails
             if s1_result is None:
                 s1_result = composite
@@ -930,6 +965,8 @@ def build_s1(region, event_date: date):
 
     # Check if final coverage is sufficient
     if s1_coverage < (S1_TARGET_COVERAGE * 100):
+        if had_error:
+            return _retry_later("S1")
         print(f"        S1   ! Coverage {s1_coverage:.2f}% < {S1_TARGET_COVERAGE*100}% after all windows - SKIPPING task submission")
         return None, {}
 
@@ -1017,6 +1054,7 @@ def build_s2_indices(region, event_date: date):
     current_year_coverage = 0.0
     used_cloud = None
     n_images_cur = 0
+    had_error = False   # an Earth Engine request failed: retry, never mark NA
 
     for cloud_threshold in all_cloud_thresholds:
         print(f"        S2   → Cloud threshold {cloud_threshold}%: ", end="")
@@ -1031,6 +1069,7 @@ def build_s2_indices(region, event_date: date):
                 continue  # Skip to next cloud threshold
         except Exception as e:
             print(f"Failed to check collection size: {e}")
+            had_error = True
             continue
 
         print(f"{num_images} images, ", end="")
@@ -1059,6 +1098,7 @@ def build_s2_indices(region, event_date: date):
 
         except Exception as e:
             print(f"Failed to calculate coverage: {e}")
+            had_error = True
             # Keep building composites even if coverage check fails
             if current_year_result is None:
                 current_year_result = composite
@@ -1067,6 +1107,8 @@ def build_s2_indices(region, event_date: date):
 
     # If no composite was built (no S2 images available), mark as NA
     if current_year_result is None:
+        if had_error:
+            return _retry_later("S2")
         print("        S2   ! No S2 images available - SKIPPING task submission")
         return None, {}
 
@@ -1113,6 +1155,7 @@ def build_s2_indices(region, event_date: date):
                     continue  # Skip to next cloud threshold
             except Exception as e:
                 print(f"Failed to check collection size: {e}")
+                had_error = True
                 continue
 
             print(f"{num_images} images, ", end="")
@@ -1137,6 +1180,7 @@ def build_s2_indices(region, event_date: date):
 
             except Exception as e:
                 print(f"Failed to calculate coverage: {e}")
+                had_error = True
                 if seasonal_result is None:
                     seasonal_result = composite
                 else:
@@ -1152,14 +1196,18 @@ def build_s2_indices(region, event_date: date):
                 print(f"        S2   ✓ Added seasonal fallback, final coverage = {final_coverage:.2f}%")
 
                 if final_coverage < (S2_COVERAGE_THRESHOLD * 100):
+                    if had_error:
+                        return _retry_later("S2")
                     print(f"        S2   ! Coverage {final_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% even after seasonal - SKIPPING task submission")
                     return None, {}
 
                 return final_result.unmask(-9999), _s2_prov(True, seasonal_year, final_coverage)
             except Exception as e:
-                print(f"        S2   ! Failed to calculate final coverage: {e} - SKIPPING task submission")
-                return None, {}
+                print(f"        S2   ! Failed to calculate final coverage: {e}")
+                return _retry_later("S2")
         else:
+            if had_error:
+                return _retry_later("S2")
             print(f"        S2   ! No seasonal images available, coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% - SKIPPING task submission")
             return None, {}
 
@@ -1167,6 +1215,8 @@ def build_s2_indices(region, event_date: date):
         # Handle leap year edge case (Feb 29)
         print("        S2 Seasonal fallback: Leap year edge case (Feb 29) - skipping seasonal")
         if current_year_coverage < (S2_COVERAGE_THRESHOLD * 100):
+            if had_error:
+                return _retry_later("S2")
             print(f"        S2   ! Coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% - SKIPPING task submission")
             return None, {}
         return current_year_result.unmask(-9999), _s2_prov(False, None, current_year_coverage)
@@ -1224,10 +1274,11 @@ def record_composite(act_name: str, layer: str, filename: str,
 
 # ─── MAIN ────────────────────────────────────────────────────────────────────
 
-def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -> int:
+def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -> Tuple[int, int]:
     """
-    Submit all missing GEE tasks for one activation folder.
-    Returns number of new tasks submitted.
+    Download all missing layers of one mapping product.
+    Returns (layers downloaded, layers that failed and stay pending for the
+    next run).
     """
     act_name = act_folder.name
 
@@ -1237,24 +1288,25 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
     # Check if activation has any NA layers - skip if so
     if download_tracker.has_na(act_name):
         print("    ⚠ Product has NA layers (no images available) — skipping")
-        return 0
+        return 0, 0
 
     # Parse event date
     event_date = _parse_event_date(act_name)
     if not event_date:
         print(f"    ! cannot parse event date from '{act_name}' — skipping")
-        return 0
+        return 0, 0
 
     # Read AOI bounds
     bounds = _read_aoi_bounds(act_folder)
     if not bounds:
         print("    ! no AOI shapefile found — skipping")
-        return 0
+        return 0, 0
 
     minx, miny, maxx, maxy, crs_tf = _snap_bounds(*bounds, PIXEL_DEG)
     region = _gee_region(minx, miny, maxx, maxy)
 
     submitted = 0
+    failed = 0
 
     # Helper: build the output path stem, {activation}/{layer}
     def prefix(layer: str) -> str:
@@ -1288,6 +1340,9 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
             build = COMPOSITE_BUILDERS[spec.builder_name]
             img, prov = build(region, event_date)
             if img is None:
+                if prov.get("retry"):
+                    failed += 1
+                    continue
                 print("        ✗ Marked as NA (no images available)")
                 download_tracker.mark_layer_na(emsr_code, act_name, key)
                 continue
@@ -1341,8 +1396,9 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
             download_tracker.upsert(rec)
 
         submitted += int(ok)
+        failed += int(not ok)
 
-    return submitted
+    return submitted, failed
 
 
 def main():
@@ -1386,6 +1442,7 @@ def main():
         print("\nInitialising GEE …")
         try:
             ee.Initialize()
+            ee.data.setDeadline(EE_REQUEST_DEADLINE_MS)
             print("  ✓ GEE authenticated")
         except Exception as e:
             print(f"  ✗ GEE init failed: {e}")
@@ -1430,6 +1487,7 @@ def main():
                   f"mapping product(s) that still need layers")
 
         total_submitted = 0
+        total_failed    = 0
         total_skipped   = 0
         total_skipped_na = 0
         total_no_date   = 0
@@ -1459,8 +1517,9 @@ def main():
             print(f"\n[{i}/{len(folders)}] {act_name}")
             print(f"    Missing layers: {', '.join(missing)}")
 
-            n = submit_for_activation(folder, download_tracker)
+            n, n_failed = submit_for_activation(folder, download_tracker)
             total_submitted += n
+            total_failed += n_failed
             if n == 0 and missing:
                 total_no_date += 1
 
@@ -1482,6 +1541,7 @@ def main():
         print("=" * 72)
         print(f"  Products processed this run        : {processed_count}")
         print(f"  Layers downloaded this run         : {total_submitted}")
+        print(f"  Layers failed (retried next run)   : {total_failed}")
         print(f"  Products already complete (skipped): {total_skipped}")
         print(f"  Products skipped (NA layer)        : {total_skipped_na}")
         print(f"  Products with no layer downloaded  : {total_no_date}")
@@ -1491,6 +1551,10 @@ def main():
         print("  Note: Products with 'NA' in an enabled core layer are skipped")
         print("        (NA = no GEE images available for that layer)")
         print()
+        if total_failed:
+            print(f"  {total_failed} layer(s) failed and are still pending: run Step 2 again")
+            print("  before Step 3, or those products stay out of the catalog.")
+            print()
         print("  Layers were downloaded directly to data/GEE_exports/.")
         print("  Next: run Script 3 to validate/preprocess, then Script 4 → patches")
         print("=" * 72)

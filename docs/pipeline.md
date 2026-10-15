@@ -250,5 +250,6 @@ still catalogued, so adding an experimental layer can never shrink the dataset.
 | Step 3: an event is missing from the catalog | An event missing a *core* layer is excluded by design and listed in `3_missing_layers_report.csv`. The usual cause is `S2_indices` marked `NA` in `2_gee_export_status.csv`, meaning Earth Engine held no Sentinel-2 scene for that AOI and window. |
 | Step 4: `no GEE export, skipped` | Step 2 has not completed for that event, or Step 3 has not yet catalogued it. |
 | Step 4: an event yields 0 patches | The AOI is smaller than one 2.56 km patch in some direction. Reported per event and safe to ignore. |
+| Step 2: `Layers failed (retried next run)` is not 0 | A network or Earth Engine error, or a download that received no data for 15 minutes. Run Step 2 again before Step 3; it fetches only the missing layers. A slow connection alone does not fail a layer. |
 | A step stops partway | Re-run the same command. Steps 1, 2 and 4 resume from what is already on disk. |
 | Step 2 appears idle | Large tiled Sentinel-1/2 downloads can take minutes. A `.tmp.tif` means the atomic download is still in progress. |
