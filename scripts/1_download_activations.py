@@ -41,7 +41,7 @@ editing this file; a short window is the cheapest way to trial the pipeline:
 
     python scripts/1_download_activations.py --start 2026-02-18 --end 2026-02-22
 
-Dependencies: requests, beautifulsoup4, PyMuPDF (fitz), urllib3
+Dependencies: requests, beautifulsoup4, PyMuPDF, urllib3
 """
 
 # ─── CONFIG ──────────────────────────────────────────────────────────────────
@@ -119,9 +119,9 @@ def _setup_logging() -> _Tee:
     return tee
 
 try:
-    import fitz  # PyMuPDF
+    import pymupdf  # PyMuPDF >= 1.24.3; its legacy module name "fitz" is deprecated
 except ImportError:
-    print("ERROR: PyMuPDF not installed.  Run:  pip install PyMuPDF")
+    print("ERROR: PyMuPDF 1.24.3 or newer is not installed.  Run:  pip install -r requirements.txt")
     sys.exit(1)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -752,7 +752,7 @@ class PDFParser:
         Joins each block into a single line (fixes spaced-font artefact).
         Returns concatenated block texts separated by ' | '.
         """
-        doc = fitz.open(str(pdf_path))
+        doc = pymupdf.open(str(pdf_path))
         parts = []
         for page_num in range(len(doc)):
             page = doc[page_num]

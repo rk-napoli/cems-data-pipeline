@@ -329,7 +329,7 @@ def make_plots(df, ev):
         if not order:
             return
         ct = pd.crosstab(df[column], df["split"]).reindex(order).fillna(0)
-        n = ct.sum(1)
+        n = ct.sum(axis=1)
         frac = ct.div(n, axis=0) * 100
         fig, ax = plt.subplots(figsize=(11, 0.9 * len(order) + 1.8))
         y = np.arange(len(order))[::-1]
