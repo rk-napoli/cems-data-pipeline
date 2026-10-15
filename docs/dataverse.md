@@ -8,7 +8,7 @@ use the data as published; the pipeline is only needed to extend the dataset.
 ```text
 patches/<EMSR>/…tar     442 archives   ~649 GiB   the image patches, four GeoTIFFs per patch
 annotations/…tar          2 archives   ~3.5 GiB   the original CEMS shapefiles
-metadata/metadata.tar     1 archive    ~194 MiB   metadata, split and archive-index CSVs
+metadata/metadata.tar     1 archive    ~190 MiB   metadata, split and archive-index CSVs
 ```
 
 ## Patch archives
@@ -79,39 +79,64 @@ files.
 
 ## Downloading
 
-Get `metadata/metadata.tar` first and look up the archive of a product:
+No account or API token is needed. Single files can be downloaded from the
+dataset page; for many files, use the commands below. They are Bash commands for
+a Linux terminal (on Windows, use WSL) and need `curl` and Python 3. Run them in
+the folder where the data should go; every file keeps its Dataverse folder
+(`patches/`, `annotations/`, `metadata/`).
+
+**1. List the files.** This writes `files.txt`, one line per file with its id,
+MD5 checksum and path:
 
 ```bash
-tar -xf metadata/metadata.tar -C metadata/
-grep EMSR712_AOI08_Fuhse_River_DEL_PRODUCT_20231224 metadata/tar_index.csv
-# patches/EMSR712/EMSR712.group28of29.tar,EMSR712,AOI08,EMSR712_AOI08_Fuhse_River_DEL_PRODUCT_20231224,0,179,180,...
+curl -sS --fail "https://dataverse.harvard.edu/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/A7X9JD" \
+  | python3 -c "import json, sys
+for f in json.load(sys.stdin)['data']['latestVersion']['files']:
+    d = f['dataFile']
+    print(d['id'], d['md5'], (f.get('directoryLabel') or '.') + '/' + d['filename'])" \
+  > files.txt
 ```
 
-Single archives can be downloaded from the dataset page. For many archives, use
-the Dataverse API; the file listing gives each file's id and folder:
+**2. Download.** This downloads every file listed in `files.txt`. Run it again
+until it reports no failures: finished files are skipped, and an interrupted
+file continues where it stopped.
 
 ```bash
-curl -s "https://dataverse.harvard.edu/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/A7X9JD" \
-  | python3 -c "import json,sys
-for f in json.load(sys.stdin)['data']['latestVersion']['files']:
-    d=f['dataFile']; print(d['id'], (f.get('directoryLabel') or '.') + '/' + d['filename'])" \
-  > files.txt
-
-# download everything listed (or filter files.txt first), keeping the folders
-while read -r id path; do
+while read -r id md5 path; do
+  [ -f "$path" ] && continue
   mkdir -p "$(dirname "$path")"
-  [ -s "$path" ] || curl -sSL -o "$path" "https://dataverse.harvard.edu/api/access/datafile/$id"
+  curl -sS --fail -L --retry 5 -C - -o "$path.part" "https://dataverse.harvard.edu/api/access/datafile/$id" \
+    && mv "$path.part" "$path" || echo "failed: $path"
 done < files.txt
 ```
 
-Verify each archive against `tar_checksums.csv` (patches) or
-`cems_annotations_index.csv` (annotations), then extract the patch archives into
-one folder:
+**3. Check.** This compares every downloaded file with its MD5 checksum and
+prints only the files that do not match:
 
 ```bash
-md5sum patches/EMSR712/EMSR712.group28of29.tar     # compare with the md5 column
-tar -xf patches/EMSR712/EMSR712.group28of29.tar -C FloodPULSEO/patches/
+awk '{print $2 "  " $3}' files.txt | md5sum -c --quiet
 ```
 
-The full release needs about 650 GiB, plus about 9 GiB for the rebuilt
-`input_80m` files.
+**4. Extract.** All patch archives extract into one folder, and the annotation
+archives into another:
+
+```bash
+mkdir -p FloodPULSEO/patches FloodPULSEO/annotations
+for t in patches/*/*.tar; do tar -xf "$t" -C FloodPULSEO/patches; done
+for t in annotations/*.tar; do tar -xf "$t" -C FloodPULSEO/annotations; done
+tar -xf metadata/metadata.tar -C metadata/
+```
+
+**Only part of the release.** Copy the lines you need from `files.txt` into
+`selected.txt` and use `selected.txt` in place of `files.txt` in steps 2 and 3.
+`tar_index.csv` in `metadata.tar` tells which archive holds a product:
+
+```bash
+grep EMSR712_AOI08_Fuhse_River_DEL_PRODUCT_20231224 metadata/tar_index.csv
+# patches/EMSR712/EMSR712.group28of29.tar,EMSR712,AOI08,EMSR712_AOI08_Fuhse_River_DEL_PRODUCT_20231224,0,179,180,...
+grep EMSR712.group28of29.tar files.txt > selected.txt
+```
+
+The full release needs about 650 GiB, the same again while it is extracted
+(delete each archive after extracting it if space is short), plus about 6.5 GiB
+for the rebuilt `input_80m` files.

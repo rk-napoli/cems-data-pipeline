@@ -10,7 +10,7 @@ the Dataverse release: a dataset built with the [pipeline](../docs/pipeline.md) 
 
 You need the Python environment from [Setup](../README.md#setup), an Earth Engine
 account with a Cloud project, about 3 GiB for the MERIT downloads and about
-9 GiB for the 566,669 `input_80m` files.
+6.5 GiB for the 566,669 `input_80m` files.
 
 Run the commands below from the repository root.
 
