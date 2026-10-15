@@ -113,8 +113,7 @@ The pipeline code is released under the [MIT License](LICENSE).
 A data paper describing FloodPULSEO is in preparation. Until it appears, please cite the Harvard Dataverse record.
 
 ```
-Kumar, R., Surojaya, A., and Dasgupta, A. (2026). FloodPULSEO: A Global Satellite-Hydrology
-Dataset for Deep Learning-based Flood Inundation Prediction. Harvard Dataverse.
+Kumar, R., Surojaya, A., and Dasgupta, A. (2026). FloodPULSEO. Harvard Dataverse.
 https://doi.org/10.7910/DVN/A7X9JD
 ```
 
