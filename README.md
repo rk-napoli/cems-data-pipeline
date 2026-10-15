@@ -123,4 +123,4 @@ https://doi.org/10.7910/DVN/A7X9JD
 - **Ali Surojaya** — Data-driven Computing in Civil Engineering, RWTH Aachen University, Germany
 - **Antara Dasgupta** — Data-driven Computing in Civil Engineering, RWTH Aachen University, Germany
 
-Correspondence: Antara Dasgupta (dasgupta@dcc.rwth-aachen.de). For questions about the pipeline code, open an issue in this repository.
+Correspondence: Ravi Kumar (ravi.kumar@latitudo40.com). For questions about the pipeline code, open an issue in this repository.
