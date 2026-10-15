@@ -118,18 +118,26 @@ awk '{print $2 "  " $3}' files.txt | md5sum -c --quiet
 ```
 
 **4. Extract.** All patch archives extract into one folder, and the annotation
-archives into another:
+archives into another; archives that were not downloaded are skipped:
 
 ```bash
 mkdir -p FloodPULSEO/patches FloodPULSEO/annotations
-for t in patches/*/*.tar; do tar -xf "$t" -C FloodPULSEO/patches; done
-for t in annotations/*.tar; do tar -xf "$t" -C FloodPULSEO/annotations; done
-tar -xf metadata/metadata.tar -C metadata/
+for t in patches/*/*.tar; do [ -f "$t" ] && tar -xf "$t" -C FloodPULSEO/patches; done
+for t in annotations/*.tar; do [ -f "$t" ] && tar -xf "$t" -C FloodPULSEO/annotations; done
+[ -f metadata/metadata.tar ] && tar -xf metadata/metadata.tar -C metadata/
 ```
 
-**Only part of the release.** Copy the lines you need from `files.txt` into
-`selected.txt` and use `selected.txt` in place of `files.txt` in steps 2 and 3.
-`tar_index.csv` in `metadata.tar` tells which archive holds a product:
+**Only part of the release.** Steps 2 and 3 work on any list of files: put the
+lines you need from `files.txt` into `selected.txt` and use `selected.txt` in
+place of `files.txt`. First get `metadata.tar`, whose `tar_index.csv` tells which
+archive holds a product:
+
+```bash
+grep metadata/metadata.tar files.txt > selected.txt
+```
+
+Run steps 2 and 3 with `selected.txt`, then step 4. Next, select the archive of
+the product you need, and run steps 2 and 3 with `selected.txt` and step 4 again:
 
 ```bash
 grep EMSR712_AOI08_Fuhse_River_DEL_PRODUCT_20231224 metadata/tar_index.csv

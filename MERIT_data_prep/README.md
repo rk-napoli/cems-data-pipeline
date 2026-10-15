@@ -16,6 +16,8 @@ Run the commands below from the repository root.
 
 **1. Extract the patch archives** into one folder, so that it contains
 `<EMSR>/<folder_name>/patch_NNNN_input_10m.tif` (see [Downloading](../docs/dataverse.md#downloading)).
+The commands below call that folder `FloodPULSEO/patches`; give its full path if
+it is elsewhere.
 
 **2. Download MERIT Hydro**, one Earth Engine request per mapping product:
 

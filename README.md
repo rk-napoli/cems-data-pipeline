@@ -63,10 +63,11 @@ earthengine set_project YOUR_PROJECT_ID
 
 **Disk space.** Step 3 downloads HydroBASINS Level-12 on its first run, which is
 **about 3.3 GB** and dominates the footprint of a small run; the Natural Earth
-continents layer and the Köppen raster add roughly 25 MB. These are cached under
+continents layer and the Köppen rasters add about 235 MB. These are cached under
 `data/` and fetched once, however many events are processed afterwards. Budget for
-the event data on top: the three-event trial below comes to about 3.8 GB in total,
-of which 0.5 GB is the events themselves.
+the event data on top: the three-product trial in
+[Pipeline details](docs/pipeline.md#try-it-first-on-a-few-events) comes to about
+5.4 GB in total, of which 1.8 GB is the three products themselves.
 
 ---
 
