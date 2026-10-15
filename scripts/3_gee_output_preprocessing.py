@@ -29,7 +29,7 @@ one definition.
 
 The world continents layer and the Koppen raster are not in the repository; they
 are downloaded on first run, the same way HydroBASINS is fetched. Budget roughly
-3.3 GB for HydroBASINS Level-12 and ~25 MB for the other two, cached under data/
+3.3 GB for HydroBASINS Level-12 and about 235 MB for the other two, cached under data/
 and fetched once however many events are processed later.
 
 If one of those three downloads fails the run does NOT abort: the catalog is still
@@ -951,6 +951,7 @@ def main(argv=None):
     total = len(tracking_df)
     complete_count = 0
     gated_count = 0
+    not_downloaded_count = 0   # excluded only because Step 2 has not fetched them yet
     # The locally generated flood label is as fundamental as a core input.
     # Admitting an event without it caused Step 4 to emit an all-zero label.
     CORE_KEYS = set(core_keys()) | {"flood_mask"}
@@ -982,6 +983,8 @@ def main(argv=None):
         # the catalog (it lives in the missing-layers report instead).
         if core_missing:
             gated_count += 1
+            if export_folder is None:
+                not_downloaded_count += 1
             if (idx + 1) % 100 == 0:
                 print(f"  Processed {idx + 1}/{total} events...")
             continue
@@ -1038,7 +1041,7 @@ def main(argv=None):
         })
 
         if (idx + 1) % 100 == 0:
-            print(f"  Processed {idx + 1}/{total} activations...")
+            print(f"  Processed {idx + 1}/{total} events...")
 
     fieldnames = [
         'folder_name', 'basin_id', 'event_sensor',
@@ -1117,7 +1120,8 @@ def main(argv=None):
     print(f"  Flood masks rasterized       : {mask_ok}  (skipped: {mask_skip}, failed: {mask_fail})")
     print(f"  Complete (all enabled layers): {complete_count}")
     print(f"  With missing layers          : {len(missing_records)}")
-    print(f"  Excluded (missing core layer): {gated_count}")
+    print(f"  Excluded, not downloaded yet : {not_downloaded_count}")
+    print(f"  Excluded, missing core layer : {gated_count - not_downloaded_count}")
     print()
     print(f"  new this run  -> {DATASET_METADATA_CSV}")
     print(f"  full catalog  -> {COMPLETE_METADATA_CSV}")

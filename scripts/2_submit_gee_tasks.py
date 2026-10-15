@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Script 2: Submit GEE Export Tasks for Flood Activations
+Script 2: Download the Earth Engine layers of every mapping product
 
-For each activation in data/activations/ (output of Script 1), this script
+For each mapping product in data/activations/ (output of Script 1), this script
 downloads the GEE layers straight onto disk into
-data/GEE_exports/{activation}/ with tiled getDownloadURL requests, then
-continue with Script 3 preprocessing.
+data/GEE_exports/{EMSR}/{folder_name}/ with tiled getDownloadURL requests;
+Script 3 then preprocesses them.
 
-7 multi-band GeoTIFFs per activation (7 GEE tasks):
-  S1_VV_VH.tif        2 bands   Sentinel-1 VV/VH median composite (30-90 days pre-event)
+7 multi-band GeoTIFFs per mapping product:
+  S1_VV_VH.tif        2 bands   Sentinel-1 VV/VH median composite (15-60 days pre-event)
   S2_NDVI_NDBI.tif    2 bands   NDVI + NDBI from S2 with temporal fallback (both at 10m)
   MERIT.tif           4 bands   MERIT Hydro (elevation, flow dir, UDA, HAND)
   Soil.tif            2 bands   ISRIC SoilGrids v2.0 topsoil clay + sand
@@ -70,13 +70,13 @@ Band names inside each TIF encode the layer name / date, e.g.:
   MERIT.tif         → bands named 'Elevation', 'FlowDirection', 'UDA', 'HAND'
 
 Download tracking:
-  data/metadata/2_gee_export_status.csv tracks layer availability per activation:
+  data/metadata/2_gee_export_status.csv tracks layer availability per mapping product:
     - "NA" = No GEE images available (won't retry)
     - "no" = Not yet submitted / not available in exports
     - "yes" = File exists and passes validation
-  Activations with an "NA" enabled core layer are skipped automatically.
+  Products with an "NA" enabled core layer are skipped automatically.
   A missing custom layer is tracked but does not exclude the event.
-  Activations without a flood-extent polygon are skipped.
+  Products without a flood-extent polygon are skipped.
 
 Modes:
   Edit SUBMIT_TO_GEE in CONFIG section to "yes" or "no"
@@ -87,7 +87,7 @@ Downloads land in: data/GEE_exports/{EMSR_code}/{act_folder_name}/{layer}.tif
 Then run Script 3 to validate exports and produce the catalog.
 
 Options:
-  --limit N          download layers for at most N activations, then stop.
+  --limit N          download layers for at most N mapping products, then stop.
                      Use it for a first trial run: every layer already on disk
                      is kept, so a later run without --limit resumes from here.
   --update-tracking  only refresh 2_gee_export_status.csv, download nothing.
@@ -710,10 +710,10 @@ def update_download_tracking_csv(download_tracker: DownloadTracker):
     )
 
     if not activation_folders:
-        print(f"  ! No activation folders found in {ACTIVATIONS_DIR}")
+        print(f"  ! No mapping product folders found in {ACTIVATIONS_DIR}")
         return
 
-    print(f"  Scanning {len(activation_folders)} activation folders …")
+    print(f"  Scanning {len(activation_folders)} mapping products …")
 
     for act_folder in activation_folders:
             folder_name = act_folder.name
@@ -787,7 +787,7 @@ def update_download_tracking_csv(download_tracker: DownloadTracker):
 
         print(f"  ✓ Written {len(tracking_records)} records to {GEE_TASKS_CSV}")
     else:
-        print("  ! No activations with flood extent found")
+        print("  ! No mapping products with flood extent found")
 
 
 # ─── GEE IMAGE BUILDERS ───────────────────────────────────────────────────────
@@ -1236,7 +1236,7 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
 
     # Check if activation has any NA layers - skip if so
     if download_tracker.has_na(act_name):
-        print("    ⚠ Activation has NA layers (no images available) — skipping")
+        print("    ⚠ Product has NA layers (no images available) — skipping")
         return 0
 
     # Parse event date
@@ -1346,11 +1346,11 @@ def submit_for_activation(act_folder: Path, download_tracker: DownloadTracker) -
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Submit GEE export tasks for flood activations")
+    parser = argparse.ArgumentParser(description="Download the Earth Engine layers of each mapping product")
     parser.add_argument('--update-tracking', action='store_true',
                        help='Only update download tracking CSV (no downloads)')
     parser.add_argument('--limit', type=int, metavar='N', default=None,
-                       help='Download layers for at most N activations, then '
+                       help='Download layers for at most N mapping products, then '
                             'stop. Use for a first trial run: the pipeline is '
                             'resumable, so a later run without --limit '
                             'continues where this one stopped.')
@@ -1366,7 +1366,7 @@ def main():
     status_only = args.update_tracking
 
     print("=" * 72)
-    print("  GEE Export Task Submission  (Script 2)")
+    print("  Earth Engine layer download  (Script 2)")
     print(f"  BASE_DIR         : {BASE_DIR}")
     print(f"  Activations dir  : {ACTIVATIONS_DIR}")
     print(f"  GEE exports dir  : {GEE_EXPORTS_DIR}")
@@ -1390,6 +1390,7 @@ def main():
         except Exception as e:
             print(f"  ✗ GEE init failed: {e}")
             print("  Run:  earthengine authenticate")
+            print("  and, if no Cloud project is set:  earthengine set_project YOUR_PROJECT_ID")
             sys.exit(1)
 
     META_DIR.mkdir(parents=True, exist_ok=True)
@@ -1419,14 +1420,14 @@ def main():
             for sub in emsr_dir.iterdir() if sub.is_dir()
         )
         if not folders:
-            print(f"\n! No activation folders in {ACTIVATIONS_DIR}")
+            print(f"\n! No mapping product folders in {ACTIVATIONS_DIR}")
             sys.exit(1)
 
-        print(f"\nFound {len(folders)} activation folders")
+        print(f"\nFound {len(folders)} mapping products")
 
         if args.limit:
             print(f"  --limit {args.limit}: stopping after {args.limit} "
-                  f"activation(s) that still need layers")
+                  f"mapping product(s) that still need layers")
 
         total_submitted = 0
         total_skipped   = 0
@@ -1471,7 +1472,7 @@ def main():
             # without the flag continues where this left off.
             if args.limit and processed_count >= args.limit:
                 print(f"\n  --limit {args.limit} reached: stopping after "
-                      f"{processed_count} activation(s).")
+                      f"{processed_count} mapping product(s).")
                 break
 
         # ── Summary ───────────────────────────────────────────────────────────
@@ -1479,14 +1480,15 @@ def main():
         print("=" * 72)
         print("  SUMMARY")
         print("=" * 72)
-        print(f"  Activations fully submitted       : {total_skipped}")
-        print(f"  Activations skipped (has NA layers): {total_skipped_na}")
-        print(f"  New tasks submitted                : {total_submitted}")
-        print(f"  Skipped (no date / no AOI)         : {total_no_date}")
+        print(f"  Products processed this run        : {processed_count}")
+        print(f"  Layers downloaded this run         : {total_submitted}")
+        print(f"  Products already complete (skipped): {total_skipped}")
+        print(f"  Products skipped (NA layer)        : {total_skipped_na}")
+        print(f"  Products with no layer downloaded  : {total_no_date}")
         print()
         print(f"  Download tracking CSV: {GEE_TASKS_CSV}")
         print()
-        print("  Note: Activations with 'NA' in an enabled core layer are skipped")
+        print("  Note: Products with 'NA' in an enabled core layer are skipped")
         print("        (NA = no GEE images available for that layer)")
         print()
         print("  Layers were downloaded directly to data/GEE_exports/.")
