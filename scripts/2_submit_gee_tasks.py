@@ -35,19 +35,16 @@ Temporal Fallback Strategy (Smart Iterative with Real Coverage Checking):
   S2_indices (NDVI/NDBI):
     Iterative approach with REAL coverage measurement:
 
-    Step 1 - Current Year (S2_WINDOW_DAYS before event, default 30 days):
-      For each cloud threshold (30% → 40% → 50% → 60% → 70%):
-        - Build composite
+    Step 1 - Current Year, windows of 30, 60 and 90 days before the mapping date:
+      For each window, for each cloud threshold (30% → 40% → 50% → 60% → 70%):
+        - Build composite, fill only the gaps left so far
         - Calculate ACTUAL coverage with .getInfo()
-        - Print real coverage percentage
         - If coverage >= 98%: STOP (coverage sufficient!)
-        - If coverage < 98%: Try next cloud threshold
 
-    Step 2 - Seasonal Fallback (only if all current year thresholds insufficient):
-      - Check if coverage < 98% after trying all current year thresholds
-      - If yes: Use same iterative approach with seasonal period
-        Year Selection: always the PREVIOUS year, so no image is acquired after the event
-      - Fill current year gaps with seasonal data
+    Step 2 - Adjacent-year fill (only if 98% is not reached at 90 days):
+      - Same ladder ending on the same date of the previous year
+        (an adjacent year that lies before the event, so no image is acquired after it)
+      - Fills only the gaps the current year left
 
     Why This is SMARTER:
       ✓ Uses .getInfo() to get ACTUAL coverage percentage (not blind server-side)
@@ -104,14 +101,14 @@ S1_WINDOWS = [15, 30, 45, 60]       # Progressive windows
 S1_TARGET_COVERAGE = 0.99           # Target 99% coverage
 
 # Sentinel-2: Simple approach with smart seasonal fallback
-S2_WINDOW_DAYS = 30                 # Temporal window (days before event, configurable)
+S2_WINDOWS = [30, 60, 90]           # Windows (days before the mapping date), tried in turn
 S2_CLOUD_INITIAL = 30               # Initial cloud threshold (user configurable: 10, 20, 30, etc.)
-S2_CLOUD_PROGRESSIVE = [40, 50, 60, 70] # Progressive relaxation within the window
-S2_COVERAGE_THRESHOLD = 0.98        # If coverage < 98%, add seasonal fallback
+S2_CLOUD_PROGRESSIVE = [40, 50, 60, 70] # Progressive relaxation within each window
+S2_COVERAGE_THRESHOLD = 0.98        # Coverage at which the ladder stops
 
-# Seasonal fallback (only triggered if current year has >1% gaps)
+# Adjacent-year fill (only triggered if the current-year ladder leaves >2% gaps)
 S2_USE_SEASONAL_FALLBACK = True     # Enable/disable seasonal fallback
-S2_SEASONAL_STRATEGY = 'previous'   # same season of the previous year only, never after the event
+S2_SEASONAL_STRATEGY = 'previous'   # adjacent-year fill uses the previous year, never after the event
 
 # GEE export pixel size (degrees) - fine reference grid for the 10 m layers.
 # S1, S2 indices and ESA_PW are exported on this grid. MERIT (90 m) and SoilGrids
@@ -985,34 +982,22 @@ def build_s1(region, event_date: date):
 
 def build_s2_indices(region, event_date: date):
     """
-    Sentinel-2 NDVI/NDBI composite with iterative coverage checking.
+    Sentinel-2 NDVI/NDBI median composite, built as in the data paper.
 
-    Strategy - Smart Iterative Approach:
-      1. Current Year (S2_WINDOW_DAYS before event):
-         - Iterate through cloud thresholds: initial → +10% → +10% → ...
-         - For each threshold:
-           a. Build composite
-           b. Calculate ACTUAL coverage using .getInfo()
-           c. Print real coverage percentage
-           d. If coverage >= threshold (98%): STOP and use this composite
-           e. If coverage < threshold: continue to next cloud threshold
+    The composite uses the 30 days before the mapping date, and the scene
+    cloud-cover limit is raised in steps from 30 % to 70 %. Where gaps remain,
+    the window is extended in 30-day steps to at most 90 days, and gaps that
+    still remain are filled from the same window of an adjacent year (the
+    previous one, so no image is acquired after the event). Every step only
+    fills pixels the earlier steps left empty, and the ladder stops as soon as
+    S2_COVERAGE_THRESHOLD of the AOI is covered.
 
-      2. Seasonal Fallback (only if all current year thresholds insufficient):
-         - Same iterative approach with seasonal period
-         - Always the previous year, so no image is acquired after the event
-
-    Why This is SMARTER:
-      ✓ Uses .getInfo() to measure ACTUAL coverage (not server-side blind check)
-      ✓ Stops early when coverage sufficient (doesn't waste computation)
-      ✓ Prints real coverage percentages (user visibility)
-      ✓ Only builds composites that are needed
-      ✓ Learned from proven production code (download_gee_layers.py)
-
-    Returns 2-band image: NDVI, NDBI (no date information in bands).
+    Returns (2-band image NDVI, NDBI or None, provenance dict).
     """
-    print(f"        S2 Config: window={S2_WINDOW_DAYS}d, cloud_initial={S2_CLOUD_INITIAL}%, "
-          f"cloud_progressive={S2_CLOUD_PROGRESSIVE}, coverage_threshold={S2_COVERAGE_THRESHOLD}")
-    print(f"        S2 Period: {(event_date - timedelta(days=S2_WINDOW_DAYS)).isoformat()} to {event_date.isoformat()}")
+    all_cloud_thresholds = [S2_CLOUD_INITIAL] + S2_CLOUD_PROGRESSIVE
+    target = S2_COVERAGE_THRESHOLD * 100
+    print(f"        S2 Config: windows={S2_WINDOWS}d, cloud {all_cloud_thresholds}%, "
+          f"coverage_threshold={S2_COVERAGE_THRESHOLD}")
 
     def _get_s2_collection(start_date: date, end_date: date, cloud_threshold: int):
         """Get S2 collection for date range, filtered by cloud threshold."""
@@ -1035,198 +1020,79 @@ def build_s2_indices(region, event_date: date):
         ndbi = s2_median.normalizedDifference(["B11", "B8"]).rename("NDBI")
         return ee.Image.cat([ndvi, ndbi])
 
+    def _ladder(anchor: date, label: str, result=None):
+        """
+        Climb windows x cloud limits before `anchor`, filling only the gaps
+        left by earlier steps. Returns (result, coverage, window, cloud,
+        n_images, had_error); coverage is that of the combined result.
+        """
+        coverage, used = 0.0, (None, None, 0)
+        had_error = False
+        print(f"        S2 {label}: windows ending {anchor.isoformat()}")
+        for window in S2_WINDOWS:
+            start = anchor - timedelta(days=window)
+            for cloud in all_cloud_thresholds:
+                print(f"        S2   → {window} d, cloud < {cloud}%: ", end="")
+                col = _get_s2_collection(start, anchor, cloud)
+                try:
+                    n = col.size().getInfo()
+                except Exception as e:
+                    print(f"Failed to check collection size: {e}")
+                    had_error = True
+                    continue
+                if n == 0:
+                    print("no scenes")
+                    continue
+                composite = _build_indices_from_collection(col)
+                result = composite if result is None else result.unmask(composite)
+                try:
+                    coverage = calculate_coverage(result, region)
+                except Exception as e:
+                    print(f"{n} scenes, failed to calculate coverage: {e}")
+                    had_error = True
+                    continue
+                used = (window, cloud, n)
+                print(f"{n} scenes, coverage = {coverage:.2f}%")
+                if coverage >= target:
+                    print(f"        S2   ✓ {coverage:.2f}% covered, stopping")
+                    return result, coverage, *used, had_error
+        return result, coverage, *used, had_error
 
-    def _s2_prov(seasonal_used, seasonal_year, final_cov):
-        """Provenance for the composite registry."""
-        return {
-            "window_days": S2_WINDOW_DAYS,
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-            "cloud_pct": used_cloud,
-            "n_images": n_images_cur,
-            "coverage_pct": round(final_cov, 2),
-            "seasonal_fallback": bool(seasonal_used),
-            "seasonal_year": seasonal_year or "",
-        }
+    # ── Current year ──────────────────────────────────────────────────────
+    result, coverage, window, cloud, n_images, had_error = _ladder(event_date, "current year")
+    prov = {"window_days": window, "cloud_pct": cloud, "n_images": n_images,
+            "start_date": (event_date - timedelta(days=window)).isoformat() if window else "",
+            "end_date": event_date.isoformat()}
 
-    # ── Iterative Coverage Check: Current Year ────────────────────────────
-    start_date = event_date - timedelta(days=S2_WINDOW_DAYS)
-    end_date = event_date
-    all_cloud_thresholds = [S2_CLOUD_INITIAL] + S2_CLOUD_PROGRESSIVE
-
-    print("        S2 Current Year: Iterating through cloud thresholds...")
-
-    current_year_result = None
-    current_year_coverage = 0.0
-    used_cloud = None
-    n_images_cur = 0
-    had_error = False   # an Earth Engine request failed: retry, never mark NA
-
-    for cloud_threshold in all_cloud_thresholds:
-        print(f"        S2   → Cloud threshold {cloud_threshold}%: ", end="")
-
-        col = _get_s2_collection(start_date, end_date, cloud_threshold)
-
-        # Check if collection has images BEFORE building composite
-        try:
-            num_images = col.size().getInfo()
-            if num_images == 0:
-                print("No S2 images (0 images found)")
-                continue  # Skip to next cloud threshold
-        except Exception as e:
-            print(f"Failed to check collection size: {e}")
-            had_error = True
-            continue
-
-        print(f"{num_images} images, ", end="")
-        composite = _build_indices_from_collection(col)
-
-        # Measure ACTUAL coverage using .getInfo()
-        try:
-            coverage = calculate_coverage(composite, region)
-            print(f"Coverage = {coverage:.2f}%")
-
-            # Progressive gap filling: keep best result so far
-            if current_year_result is None:
-                current_year_result = composite
-            else:
-                current_year_result = current_year_result.unmask(composite)
-
-            current_year_coverage = coverage
-            used_cloud = cloud_threshold
-            n_images_cur = num_images
-
-            # STOP if coverage sufficient
-            if coverage >= (S2_COVERAGE_THRESHOLD * 100):
-                print(f"        S2   ✓ Achieved {coverage:.2f}% coverage (threshold: {S2_COVERAGE_THRESHOLD*100}%)")
-                print("        S2   ✓ STOPPING - Coverage sufficient!")
-                break
-
-        except Exception as e:
-            print(f"Failed to calculate coverage: {e}")
-            had_error = True
-            # Keep building composites even if coverage check fails
-            if current_year_result is None:
-                current_year_result = composite
-            else:
-                current_year_result = current_year_result.unmask(composite)
-
-    # If no composite was built (no S2 images available), mark as NA
-    if current_year_result is None:
-        if had_error:
-            return _retry_later("S2")
-        print("        S2   ! No S2 images available - SKIPPING task submission")
-        return None, {}
-
-    # ── Check if Seasonal Fallback Needed ─────────────────────────────────
+    if coverage >= target:
+        return result.unmask(-9999), {**prov, "coverage_pct": round(coverage, 2),
+                                      "seasonal_fallback": False, "seasonal_year": ""}
     if not S2_USE_SEASONAL_FALLBACK:
-        print("        S2 Seasonal fallback: DISABLED")
-        return current_year_result.unmask(-9999), _s2_prov(False, None, current_year_coverage)
+        print("        S2 Adjacent-year fill: DISABLED")
+    else:
+        # ── Adjacent (previous) year, same ladder, filling the remaining gaps ──
+        seasonal_year = event_date.year - 1
+        try:
+            anchor = date(seasonal_year, event_date.month, event_date.day)
+        except ValueError:
+            # 29 February has no previous-year counterpart
+            anchor = None
+            print("        S2 Adjacent-year fill: 29 February, skipped")
+        if anchor is not None:
+            print(f"        S2 Adjacent-year fill: coverage {coverage:.2f}% < {target}%, using {seasonal_year}")
+            result, coverage, _, _, _, err2 = _ladder(anchor, f"{seasonal_year}", result)
+            had_error = had_error or err2
+            if coverage >= target:
+                return result.unmask(-9999), {**prov, "coverage_pct": round(coverage, 2),
+                                              "seasonal_fallback": True, "seasonal_year": seasonal_year}
 
-    # Only add seasonal if coverage insufficient
-    if current_year_coverage >= (S2_COVERAGE_THRESHOLD * 100):
-        print(f"        S2 Seasonal fallback: NOT NEEDED (coverage {current_year_coverage:.2f}% >= {S2_COVERAGE_THRESHOLD*100}%)")
-        return current_year_result.unmask(-9999), _s2_prov(False, None, current_year_coverage)
-
-    # Coverage insufficient - add seasonal fallback
-    print(f"        S2 Seasonal fallback: NEEDED (coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}%)")
-
-    # Seasonal year: always the previous year, never a year after the event
-    seasonal_year = event_date.year - 1
-    seasonal_strategy = "PREVIOUS year"
-
-    print(f"        S2 Seasonal fallback: Using {seasonal_strategy} ({seasonal_year})")
-
-    # Build seasonal composite iteratively
-    try:
-        event_seasonal = date(seasonal_year, event_date.month, event_date.day)
-        start_seasonal = event_seasonal - timedelta(days=S2_WINDOW_DAYS)
-        end_seasonal = event_seasonal
-
-        print(f"        S2 Seasonal period: {start_seasonal.isoformat()} to {end_seasonal.isoformat()}")
-        print("        S2 Seasonal: Iterating through cloud thresholds...")
-
-        seasonal_result = None
-
-        for cloud_threshold in all_cloud_thresholds:
-            print(f"        S2   → Cloud threshold {cloud_threshold}%: ", end="")
-
-            col = _get_s2_collection(start_seasonal, end_seasonal, cloud_threshold)
-
-            # Check if collection has images BEFORE building composite
-            try:
-                num_images = col.size().getInfo()
-                if num_images == 0:
-                    print("No S2 images (0 images found)")
-                    continue  # Skip to next cloud threshold
-            except Exception as e:
-                print(f"Failed to check collection size: {e}")
-                had_error = True
-                continue
-
-            print(f"{num_images} images, ", end="")
-            composite = _build_indices_from_collection(col)
-
-            # Measure ACTUAL coverage
-            try:
-                coverage = calculate_coverage(composite, region)
-                print(f"Coverage = {coverage:.2f}%")
-
-                # Progressive gap filling
-                if seasonal_result is None:
-                    seasonal_result = composite
-                else:
-                    seasonal_result = seasonal_result.unmask(composite)
-
-                # STOP if coverage sufficient
-                if coverage >= (S2_COVERAGE_THRESHOLD * 100):
-                    print(f"        S2   ✓ Seasonal achieved {coverage:.2f}% coverage")
-                    print("        S2   ✓ STOPPING - Coverage sufficient!")
-                    break
-
-            except Exception as e:
-                print(f"Failed to calculate coverage: {e}")
-                had_error = True
-                if seasonal_result is None:
-                    seasonal_result = composite
-                else:
-                    seasonal_result = seasonal_result.unmask(composite)
-
-        # Fill current year gaps with seasonal
-        if seasonal_result is not None:
-            final_result = current_year_result.unmask(seasonal_result)
-
-            # Calculate final coverage after adding seasonal
-            try:
-                final_coverage = calculate_coverage(final_result, region)
-                print(f"        S2   ✓ Added seasonal fallback, final coverage = {final_coverage:.2f}%")
-
-                if final_coverage < (S2_COVERAGE_THRESHOLD * 100):
-                    if had_error:
-                        return _retry_later("S2")
-                    print(f"        S2   ! Coverage {final_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% even after seasonal - SKIPPING task submission")
-                    return None, {}
-
-                return final_result.unmask(-9999), _s2_prov(True, seasonal_year, final_coverage)
-            except Exception as e:
-                print(f"        S2   ! Failed to calculate final coverage: {e}")
-                return _retry_later("S2")
-        else:
-            if had_error:
-                return _retry_later("S2")
-            print(f"        S2   ! No seasonal images available, coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% - SKIPPING task submission")
-            return None, {}
-
-    except ValueError:
-        # Handle leap year edge case (Feb 29)
-        print("        S2 Seasonal fallback: Leap year edge case (Feb 29) - skipping seasonal")
-        if current_year_coverage < (S2_COVERAGE_THRESHOLD * 100):
-            if had_error:
-                return _retry_later("S2")
-            print(f"        S2   ! Coverage {current_year_coverage:.2f}% < {S2_COVERAGE_THRESHOLD*100}% - SKIPPING task submission")
-            return None, {}
-        return current_year_result.unmask(-9999), _s2_prov(False, None, current_year_coverage)
-
+    if had_error:
+        return _retry_later("S2")
+    if result is None:
+        print("        S2   ! No S2 images available - SKIPPING task submission")
+    else:
+        print(f"        S2   ! Coverage {coverage:.2f}% < {target}% after all steps - SKIPPING task submission")
+    return None, {}
 
 
 # ─── COMPOSITE PROVENANCE REGISTRY ───────────────────────────────────────────
