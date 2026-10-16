@@ -856,8 +856,9 @@ def calculate_coverage(image, aoi):
 
         except Exception as e:
             if scale == 100:  # Last attempt failed
-                print(f"        ! Coverage calculation failed at all scales: {e}")
-                return 0.0
+                # Raise rather than report 0 %: a failed request is not missing
+                # imagery, and 0 % would mark the layer NA and drop the product.
+                raise RuntimeError(f"coverage calculation failed at all scales: {e}") from e
             continue  # Try coarser scale
 
     return 0.0
@@ -1024,6 +1025,11 @@ def build_s2_indices(region, event_date: date):
 
     def _build_indices_from_collection(col):
         """Build NDVI/NDBI median composite from collection."""
+        # Select the three bands the indices use, in a fixed order and one type,
+        # before compositing. S2_SR_HARMONIZED scenes sometimes carry their bands
+        # in a different order, and median() over the raw collection then fails
+        # with "Expected a homogeneous image collection" (seen on EMSR238, 2017).
+        col = col.select(["B4", "B8", "B11"]).map(lambda img: img.toFloat())
         s2_median = col.median()
         ndvi = s2_median.normalizedDifference(["B8", "B4"]).rename("NDVI")
         ndbi = s2_median.normalizedDifference(["B11", "B8"]).rename("NDBI")
