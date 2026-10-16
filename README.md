@@ -9,7 +9,7 @@ FloodPULSEO is a global satellite remote sensing dataset for deep learning (DL)-
 The dataset pairs **566,669** co-registered image patches with observed flood extents from **1,565** Copernicus Emergency Management Service (CEMS) flood mapping products, drawn from **190** rapid-mapping activations between April 2017 and December 2025 and spanning **283** river basins, six continents, and all five Köppen climate zones.
 
 
-![Global distribution of the 1,565 flood mapping products, coloured by train, validation and test split, with insets over Europe, Central America, Madagascar and eastern Australia, and the breakdown by continent and Köppen climate zone](images/data_distributions.png)
+*Figure removed while the FloodPULSEO data paper is under review. It will be added back once the paper is published.*
 
 Europe holds 128 of the 190 events (67.4 %) and 1,092 of the 1,565 mapping products (69.8 %), because the dataset follows where CEMS was activated; the other events are in Africa (20), Asia (15), Australia/Oceania (11), North America (8) and South America (8). Using one climate class per event, 79 events are temperate, 49 cold, 30 arid, 25 tropical and 7 polar.
 
@@ -83,7 +83,7 @@ The release is on Harvard Dataverse at [doi:10.7910/DVN/A7X9JD](https://doi.org/
 
 ### Building the dataset with the pipeline
 
-![How FloodPULSEO is built: CEMS flood labels and Earth Engine layers are collected per event, then resampled and stacked into 2.56 km patches](images/pipeline.png)
+*Figure removed while the FloodPULSEO data paper is under review. It will be added back once the paper is published.*
 
 This section documents the open pipeline that builds the dataset from scratch. Use it to reproduce the release or to extend it to newer activations. The pipeline produces the eight per-event layers of the overview table (the seven geospatial layers plus the flood mask) as full-scene GeoTIFFs, Step 4 tiles them into the patches described above, and Step 5 assigns the train, validation, and test split.
 
