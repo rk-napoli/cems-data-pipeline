@@ -57,7 +57,7 @@ Statistics of every input band over the train split (381,694 patches), for norma
 | | 2 | sand | % | 40.6 | 16.6 | 10.6 | 78.3 | 11.51 % |
 | `input_2560m` | 1–30 | precipitation, days *t*−30 … *t*−1 | mm/day | 8.08 | 20.95 | 0.00 | 103.40 | 0 % |
 | | 31–60 | soil moisture, days *t*−30 … *t*−1 | m³/m³ | 0.284 | 0.117 | 0.052 | 0.720 | 1.76 % |
-| | 61 | precipitation on *t* | mm/day | 6.39 | 18.96 | 0.00 | 94.57 | 0 % |
+| | 61 | precipitation on *t* | mm/day | 6.39 | 18.95 | 0.00 | 94.57 | 0 % |
 | | 62 | soil moisture on *t* | m³/m³ | 0.312 | 0.105 | 0.090 | 0.742 | 1.76 % |
 
 ## Event metadata
